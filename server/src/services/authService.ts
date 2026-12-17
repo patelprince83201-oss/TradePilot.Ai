@@ -1,0 +1,641 @@
+import crypto from 'node:crypto';
+import nodemailer from 'nodemailer';
+import { config } from '../config.js';
+import { db } from '../db.js';
+import {
+  hashOtp,
+  sha256Hex,
+  signSessionToken,
+  signVerificationToken,
+  verifyOtpHash,
+} from '../security.js';
+
+export type OtpChannel = 'email' | 'mobile';
+export type OtpPurpose =
+  | 'REGISTER_EMAIL'
+  | 'REGISTER_MOBILE'
+  | 'LOGIN_MOBILE'
+  | 'RESET_PASSWORD'
+  | 'RECOVERY_LINK'
+  | 'LINK_EMAIL'
+  | 'LINK_MOBILE';
+
+export const OTP_EXPIRY_SECONDS = 5 * 60; // 5 minutes
+export const OTP_RESEND_COOLDOWN_SECONDS = 45;
+export const OTP_MAX_ATTEMPTS = 5;
+
+const SUPPORTED_COUNTRY_CODES = new Set([
+  '+91',
+  '+1',
+  '+44',
+  '+971',
+  '+65',
+  '+61',
+  '+49',
+  '+33',
+  '+81',
+]);
+
+export function maskIdentifier(channel: OtpChannel, identifier: string): string {
+  const clean = identifier.trim();
+  if (channel === 'email') {
+    const [local, domain] = clean.split('@');
+    if (!local || !domain) return '***';
+    const maskedLocal =
+      local.length <= 2 ? `${local[0]}*` : `${local[0]}***${local[local.length - 1]}`;
+    return `${maskedLocal}@${domain}`;
+  }
+  if (clean.length <= 4) return '****';
+  return `${clean.slice(0, 3)}••••${clean.slice(-4)}`;
+}
+
+export function normalizeMobile(input: string, countryCode?: string): string | null {
+  const raw = input.replace(/[\s\-()]/g, '').trim();
+  if (!raw) return null;
+
+  let candidate = raw;
+  if (!candidate.startsWith('+')) {
+    const cc = (countryCode || '+91').trim();
+    if (!/^\+[1-9]\d{0,3}$/.test(cc) || (countryCode && !SUPPORTED_COUNTRY_CODES.has(cc))) {
+      return null;
+    }
+    const localDigits = candidate.replace(/^0+/, '');
+    if (!/^\d{6,14}$/.test(localDigits)) return null;
+    candidate = `${cc}${localDigits}`;
+  }
+
+  // Country-specific validation for India (+91): strictly 10-digit mobile starting 6-9
+  if (candidate.startsWith('+91')) {
+    return /^\+91[6-9]\d{9}$/.test(candidate) ? candidate : null;
+  }
+  return /^\+[1-9]\d{7,14}$/.test(candidate) ? candidate : null;
+}
+
+export function recordSecurityAudit(params: {
+  userId?: string | null;
+  eventType: string;
+  identifierMasked: string;
+  ipAddress?: string;
+  userAgent?: string;
+  success: boolean;
+  detail: string;
+}) {
+  db.prepare(
+    `INSERT INTO security_audit_logs
+     (id, user_id, event_type, identifier_masked, ip_address, user_agent, success, detail, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    crypto.randomUUID(),
+    params.userId ?? null,
+    params.eventType,
+    params.identifierMasked,
+    params.ipAddress ?? null,
+    params.userAgent ? params.userAgent.slice(0, 180) : null,
+    params.success ? 1 : 0,
+    params.detail,
+    new Date().toISOString()
+  );
+}
+
+export interface OtpTestTransport {
+  sendEmail?: (mail: { from: string; to: string; subject: string; text: string; html: string; otp: string; purpose: OtpPurpose }) => Promise<void>;
+  sendSms?: (sms: { to: string; otp: string; purpose: OtpPurpose }) => Promise<void>;
+  msg91SmsSend?: (params: { url: string; mobile: string; templateId: string; otp: string; sender?: string; webOtpDomain?: string; otpExpiry: number; headers: Record<string, string> }) => Promise<{ ok: boolean; status: number; body: Record<string, unknown> }>;
+}
+
+let otpTestTransport: OtpTestTransport | null = null;
+
+export function setOtpTestTransportForTests(transport: OtpTestTransport | null): void {
+  otpTestTransport = transport;
+}
+
+async function deliverEmailOtp(
+  email: string,
+  otp: string,
+  purpose: OtpPurpose
+): Promise<{ deliveryMode: 'GMAIL_SMTP' | 'TEST_TRANSPORT' }> {
+  const { smtpHost, smtpPort, smtpUser, smtpPass, smtpFrom } = config.authDelivery;
+  const purposeLabel = purpose.replace(/_/g, ' ');
+  const subject = `TradePilot Verification Code (${purposeLabel})`;
+  const text = `Your TradePilot verification code is ${otp}. This code expires in 5 minutes. Never share this code with anyone.`;
+  const html = `<div style="font-family:Inter,Arial,sans-serif;background:#0b111c;color:#e2e8f0;padding:24px;border-radius:12px;max-width:480px">
+    <h2 style="margin:0 0 8px;color:#38bdf8;font-size:18px;">TradePilot Email Verification</h2>
+    <p style="margin:0 0 16px;font-size:13px;color:#94a3b8;">Enter the 6-digit OTP below in TradePilot to complete <strong>${purposeLabel}</strong>. Never share this code with anyone.</p>
+    <div style="font-family:monospace;font-size:30px;font-weight:700;letter-spacing:6px;padding:14px 18px;background:#111a2b;border:1px solid #1e293b;border-radius:8px;color:#10b981;text-align:center;">${otp}</div>
+    <p style="margin:16px 0 0;font-size:12px;color:#64748b;">Sent to ${email}. This OTP expires in <strong>5 minutes</strong>.</p>
+  </div>`;
+
+  if (otpTestTransport?.sendEmail) {
+    await otpTestTransport.sendEmail({
+      from: smtpFrom,
+      to: email,
+      subject,
+      text,
+      html,
+      otp,
+      purpose,
+    });
+    return { deliveryMode: 'TEST_TRANSPORT' };
+  }
+
+  if (!smtpHost || !smtpUser || !smtpPass) {
+    throw new Error(
+      'Gmail SMTP email delivery is not configured on the server. Set SMTP_HOST=smtp.gmail.com, SMTP_USER, and SMTP_PASSWORD (Gmail App Password) in .env.'
+    );
+  }
+
+  const transporter = nodemailer.createTransport({
+    host: smtpHost,
+    port: smtpPort,
+    secure: smtpPort === 465,
+    ...(smtpPort !== 465 ? { requireTLS: true } : {}),
+    auth: { user: smtpUser, pass: smtpPass },
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+  });
+
+  try {
+    await transporter.sendMail({
+      from: smtpFrom,
+      to: email,
+      subject,
+      text,
+      html,
+    });
+    return { deliveryMode: 'GMAIL_SMTP' };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'SMTP delivery failed';
+    throw new Error(`Failed to send verification OTP email via SMTP: ${reason}`);
+  }
+}
+
+async function sendViaTwilio(mobile: string, otp: string): Promise<'TWILIO'> {
+  const { twilioAccountSid, twilioAuthToken, twilioFromNumber } = config.authDelivery;
+  const url = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(
+    twilioAccountSid
+  )}/Messages.json`;
+  const auth = Buffer.from(`${twilioAccountSid}:${twilioAuthToken}`).toString('base64');
+  const body = new URLSearchParams({
+    To: mobile,
+    From: twilioFromNumber,
+    Body: `Your TradePilot verification OTP is ${otp}. Valid for 5 minutes. Do not share this code.`,
+  });
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${auth}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: body.toString(),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`Twilio SMS API returned HTTP ${res.status}`);
+  return 'TWILIO';
+}
+
+function parseMsg91SmsJson(
+  ok: boolean,
+  status: number,
+  payload: Record<string, unknown> | null,
+  action: string
+): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error(`MSG91 ${action} returned an invalid response (HTTP ${status}).`);
+  }
+  const typeVal = typeof payload.type === 'string' ? payload.type.trim().toLowerCase() : '';
+  // Never assume HTTP 200 equals success — strictly check MSG91 response type
+  if (!ok || typeVal !== 'success') {
+    const errMsg =
+      (typeof payload.message === 'string' && payload.message.trim()) ||
+      `MSG91 ${action} failed (HTTP ${status}).`;
+    throw new Error(errMsg);
+  }
+  return payload;
+}
+
+function getMsg91SmsCreds(): {
+  msg91AuthKey: string;
+  msg91TemplateId: string;
+  msg91SenderId: string;
+  msg91WebOtpDomain: string;
+  msg91OtpExpiry: number;
+} {
+  const { msg91AuthKey, msg91TemplateId, msg91SenderId, msg91WebOtpDomain, msg91OtpExpiry } =
+    config.authDelivery;
+  if (otpTestTransport?.msg91SmsSend) {
+    return {
+      msg91AuthKey: msg91AuthKey || 'test_msg91_authkey',
+      msg91TemplateId: msg91TemplateId || 'test_msg91_template',
+      msg91SenderId,
+      msg91WebOtpDomain,
+      msg91OtpExpiry,
+    };
+  }
+  return { msg91AuthKey, msg91TemplateId, msg91SenderId, msg91WebOtpDomain, msg91OtpExpiry };
+}
+
+async function sendViaMsg91(mobile: string, otp: string): Promise<'MSG91'> {
+  const { msg91AuthKey, msg91TemplateId, msg91SenderId, msg91WebOtpDomain, msg91OtpExpiry } =
+    getMsg91SmsCreds();
+  const intlMobile = mobile.replace(/^\+/, '');
+  const url = new URL('https://control.msg91.com/api/v5/otp');
+  url.searchParams.set('template_id', msg91TemplateId);
+  url.searchParams.set('mobile', intlMobile);
+  url.searchParams.set('otp', otp);
+  url.searchParams.set('otp_expiry', String(msg91OtpExpiry));
+  url.searchParams.set('otp_length', '6');
+  if (msg91SenderId) {
+    url.searchParams.set('sender', msg91SenderId);
+  }
+
+  const headers = {
+    authkey: msg91AuthKey,
+    'Content-Type': 'application/json',
+  };
+  const bodyPayload: Record<string, string> = msg91WebOtpDomain
+    ? { domain: msg91WebOtpDomain }
+    : {};
+
+  if (otpTestTransport?.msg91SmsSend) {
+    const resp = await otpTestTransport.msg91SmsSend({
+      url: url.toString(),
+      mobile: intlMobile,
+      templateId: msg91TemplateId,
+      otp,
+      ...(msg91SenderId ? { sender: msg91SenderId } : {}),
+      ...(msg91WebOtpDomain ? { webOtpDomain: msg91WebOtpDomain } : {}),
+      otpExpiry: msg91OtpExpiry,
+      headers,
+    });
+    parseMsg91SmsJson(resp.ok, resp.status, resp.body, 'SendOTP');
+    return 'MSG91';
+  }
+
+  const res = await fetch(url.toString(), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(bodyPayload),
+    signal: AbortSignal.timeout(10000),
+  });
+  const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  parseMsg91SmsJson(res.ok, res.status, payload, 'SendOTP');
+  return 'MSG91';
+}
+
+export async function verifyFirebasePhoneToken(
+  idToken: string
+): Promise<{ phoneNumber: string; uid: string }> {
+  const apiKey = config.authDelivery.firebaseWebApiKey;
+  if (!apiKey) {
+    throw new Error('Firebase Phone Auth API key (FIREBASE_API_KEY) is not configured.');
+  }
+  const res = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+      signal: AbortSignal.timeout(8000),
+    }
+  );
+  if (!res.ok) {
+    throw new Error('Firebase phone verification token is invalid or expired.');
+  }
+  const data = (await res.json()) as {
+    users?: Array<{ localId?: string; phoneNumber?: string }>;
+  };
+  const user = data.users?.[0];
+  if (!user?.phoneNumber || !user?.localId) {
+    throw new Error('Firebase token does not contain a verified phone number.');
+  }
+  return { phoneNumber: user.phoneNumber, uid: user.localId };
+}
+
+async function deliverSmsOtp(
+  mobile: string,
+  otp: string,
+  purpose: OtpPurpose
+): Promise<{ deliveryMode: 'TWILIO' | 'MSG91' | 'TEST_TRANSPORT' | 'WEBSITE_DEMO'; isDemo: boolean }> {
+  const {
+    smsProvider,
+    twilioAccountSid,
+    twilioAuthToken,
+    twilioFromNumber,
+    mobileOtpDemoMode,
+  } = config.authDelivery;
+
+  if (otpTestTransport?.msg91SmsSend) {
+    return { deliveryMode: await sendViaMsg91(mobile, otp), isDemo: false };
+  }
+
+  if (otpTestTransport?.sendSms) {
+    await otpTestTransport.sendSms({ to: mobile, otp, purpose });
+    return { deliveryMode: 'TEST_TRANSPORT', isDemo: false };
+  }
+
+  const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+  const envDemoToggle = process.env.MOBILE_OTP_DEMO_MODE?.trim().toLowerCase();
+  const demoAllowedInDev =
+    !isProdRuntime &&
+    purpose !== 'RESET_PASSWORD' &&
+    (envDemoToggle !== undefined && envDemoToggle !== ''
+      ? envDemoToggle === 'true'
+      : mobileOtpDemoMode);
+
+  if (demoAllowedInDev && envDemoToggle === 'true') {
+    return { deliveryMode: 'WEBSITE_DEMO', isDemo: true };
+  }
+
+  const { msg91AuthKey, msg91TemplateId } = getMsg91SmsCreds();
+  if (smsProvider !== 'twilio' && msg91AuthKey && msg91TemplateId) {
+    return { deliveryMode: await sendViaMsg91(mobile, otp), isDemo: false };
+  }
+  if (twilioAccountSid && twilioAuthToken && twilioFromNumber) {
+    return { deliveryMode: await sendViaTwilio(mobile, otp), isDemo: false };
+  }
+
+  if (demoAllowedInDev) {
+    return { deliveryMode: 'WEBSITE_DEMO', isDemo: true };
+  }
+
+  throw new Error('Live SMS OTP delivery is not configured on the server.');
+}
+
+export async function issueOtpChallenge(params: {
+  channel: OtpChannel;
+  identifier: string;
+  purpose: OtpPurpose;
+  userId?: string | null;
+  ipAddress?: string;
+  userAgent?: string;
+}) {
+  const normId = params.identifier.trim().toLowerCase();
+  const masked = maskIdentifier(params.channel, normId);
+  const now = Date.now();
+
+  // Check resend cooldown (45s) & hourly send limit (max 6 per hour)
+  const oneHourAgoIso = new Date(now - 60 * 60 * 1000).toISOString();
+  const recent = db
+    .prepare(
+      'SELECT id, last_sent_at, resend_count FROM otp_challenges WHERE channel = ? AND identifier = ? AND purpose = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1'
+    )
+    .get(params.channel, normId, params.purpose, oneHourAgoIso) as
+    | { id: string; last_sent_at: string; resend_count: number }
+    | undefined;
+
+  if (recent) {
+    const elapsedSec = (now - new Date(recent.last_sent_at).getTime()) / 1000;
+    if (elapsedSec < OTP_RESEND_COOLDOWN_SECONDS) {
+      throw new Error(
+        `Please wait ${Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - elapsedSec)}s before requesting another OTP.`
+      );
+    }
+    const hourCount = db
+      .prepare(
+        'SELECT COUNT(*) as cnt FROM otp_challenges WHERE channel = ? AND identifier = ? AND created_at >= ?'
+      )
+      .get(params.channel, normId, oneHourAgoIso) as { cnt: number };
+    if (hourCount.cnt >= 6) {
+      recordSecurityAudit({
+        userId: params.userId,
+        eventType: 'OTP_RATE_LIMITED',
+        identifierMasked: masked,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+        success: false,
+        detail: `Exceeded hourly OTP send limit for ${params.purpose}`,
+      });
+      throw new Error('Maximum OTP requests per hour reached. Please try again later.');
+    }
+  }
+
+  const expirySeconds =
+    params.channel === 'mobile' && config.authDelivery.msg91AuthKey && config.authDelivery.msg91TemplateId
+      ? config.authDelivery.msg91OtpExpiry * 60
+      : OTP_EXPIRY_SECONDS;
+  const otp = String(crypto.randomInt(100000, 1000000));
+  const expiresAt = new Date(now + expirySeconds * 1000).toISOString();
+  const nowIso = new Date(now).toISOString();
+
+  // Deliver first before persisting active challenge
+  const delivery =
+    params.channel === 'email'
+      ? { ...(await deliverEmailOtp(normId, otp, params.purpose)), isDemo: false }
+      : await deliverSmsOtp(params.identifier.trim(), otp, params.purpose);
+
+  const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+  const isDemo = !isProdRuntime && params.channel === 'mobile' && delivery.isDemo === true;
+
+  // Always store an HMAC-SHA256 hash of the backend-generated OTP; never store plaintext OTP
+  const storedOtpHash = hashOtp(otp, normId, params.purpose);
+
+  db.prepare(
+    `INSERT INTO otp_challenges
+     (id, channel, identifier, purpose, otp_hash, delivery_mode, is_demo, attempts, resend_count, last_sent_at, expires_at, consumed_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?)`
+  ).run(
+    crypto.randomUUID(),
+    params.channel,
+    normId,
+    params.purpose,
+    storedOtpHash,
+    delivery.deliveryMode,
+    isDemo ? 1 : 0,
+    (recent?.resend_count ?? 0) + 1,
+    nowIso,
+    expiresAt,
+    nowIso
+  );
+
+  recordSecurityAudit({
+    userId: params.userId,
+    eventType: 'OTP_SENT',
+    identifierMasked: masked,
+    ipAddress: params.ipAddress,
+    userAgent: params.userAgent,
+    success: true,
+    detail: isDemo
+      ? `Issued development DEMO mobile OTP for ${params.purpose}`
+      : `Issued ${params.channel.toUpperCase()} OTP for ${params.purpose} via ${delivery.deliveryMode}`,
+  });
+
+  return {
+    expiresAt,
+    expiresInSeconds: expirySeconds,
+    cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    deliveryMode: delivery.deliveryMode,
+    isDemo,
+    ...(isDemo && !isProdRuntime && params.purpose !== 'RESET_PASSWORD' ? { demoOtp: otp } : {}),
+  };
+}
+
+export async function retrySmsOtpChallenge(params: {
+  mobile: string;
+  purpose: OtpPurpose;
+  userId?: string | null;
+  ipAddress?: string;
+  userAgent?: string;
+}) {
+  return issueOtpChallenge({
+    channel: 'mobile',
+    identifier: params.mobile.trim(),
+    purpose: params.purpose,
+    userId: params.userId,
+    ipAddress: params.ipAddress,
+    userAgent: params.userAgent,
+  });
+}
+
+export async function verifyOtpChallengeAsync(params: {
+  channel: OtpChannel;
+  identifier: string;
+  purpose: OtpPurpose;
+  otp: string;
+  userId?: string | null;
+  ipAddress?: string;
+  userAgent?: string;
+}): Promise<{ verificationToken: string; isDemo: boolean }> {
+  return verifyOtpChallenge(params);
+}
+
+export function verifyOtpChallenge(params: {
+  channel: OtpChannel;
+  identifier: string;
+  purpose: OtpPurpose;
+  otp: string;
+  userId?: string | null;
+  ipAddress?: string;
+  userAgent?: string;
+}): { verificationToken: string; isDemo: boolean } {
+  const normId = params.identifier.trim().toLowerCase();
+  const masked = maskIdentifier(params.channel, normId);
+
+  const row = db
+    .prepare(
+      'SELECT id, otp_hash, is_demo, attempts, expires_at, consumed_at FROM otp_challenges WHERE channel = ? AND identifier = ? AND purpose = ? ORDER BY created_at DESC LIMIT 1'
+    )
+    .get(params.channel, normId, params.purpose) as
+    | {
+        id: string;
+        otp_hash: string;
+        is_demo: number;
+        attempts: number;
+        expires_at: string;
+        consumed_at: string | null;
+      }
+    | undefined;
+
+  if (!row || row.consumed_at) {
+    throw new Error('No active OTP found. Please request a new code.');
+  }
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    throw new Error('OTP has expired. Please request a new verification code.');
+  }
+  if (row.attempts >= OTP_MAX_ATTEMPTS) {
+    throw new Error('Too many failed OTP attempts. Please request a new code.');
+  }
+
+  const valid = verifyOtpHash(params.otp.trim(), normId, params.purpose, row.otp_hash);
+  if (!valid) {
+    const nextAttempts = row.attempts + 1;
+    db.prepare('UPDATE otp_challenges SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
+    recordSecurityAudit({
+      userId: params.userId,
+      eventType: 'OTP_FAILED',
+      identifierMasked: masked,
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+      success: false,
+      detail: `Incorrect OTP for ${params.purpose} (${nextAttempts}/${OTP_MAX_ATTEMPTS})`,
+    });
+    const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+    throw new Error(
+      remaining > 0
+        ? `Invalid OTP code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+        : 'Too many failed OTP attempts. Please request a new verification code.'
+    );
+  }
+
+  db.prepare('UPDATE otp_challenges SET consumed_at = ? WHERE id = ?').run(
+    new Date().toISOString(),
+    row.id
+  );
+
+  const isDemo = row.is_demo === 1;
+  recordSecurityAudit({
+    userId: params.userId,
+    eventType: 'OTP_VERIFIED',
+    identifierMasked: masked,
+    ipAddress: params.ipAddress,
+    userAgent: params.userAgent,
+    success: true,
+    detail: isDemo
+      ? `Verified development DEMO ${params.channel.toUpperCase()} OTP for ${params.purpose}`
+      : `Verified ${params.channel.toUpperCase()} OTP for ${params.purpose}`,
+  });
+
+  const verificationToken = signVerificationToken({
+    purpose: params.purpose,
+    channel: params.channel,
+    identifier: normId,
+    isDemo,
+  });
+  return { verificationToken, isDemo };
+}
+
+export function createUserSession(params: {
+  userId: string;
+  emailOrMobile: string;
+  role: string;
+  ipAddress?: string;
+  userAgent?: string;
+  rememberMe?: boolean;
+}): { token: string; sessionId: string; ttlSeconds: number } {
+  const sessionId = crypto.randomUUID();
+  const rememberMe = params.rememberMe !== false;
+  const ttlSeconds = rememberMe ? 60 * 60 * 24 * 30 : 60 * 60 * 24;
+  const token = signSessionToken(
+    {
+      userId: params.userId,
+      sessionId,
+      email: params.emailOrMobile,
+      role: params.role,
+    },
+    ttlSeconds
+  );
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
+
+  db.prepare(
+    `INSERT INTO user_sessions
+     (id, user_id, token_hash, ip_address, user_agent, expires_at, revoked_at, last_seen_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+  ).run(
+    sessionId,
+    params.userId,
+    sha256Hex(token),
+    params.ipAddress ?? null,
+    params.userAgent ? params.userAgent.slice(0, 180) : null,
+    expiresAt,
+    now.toISOString(),
+    now.toISOString()
+  );
+
+  return { token, sessionId, ttlSeconds };
+}
+
+export function revokeUserSession(sessionId: string, userId: string): boolean {
+  const res = db
+    .prepare(
+      'UPDATE user_sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL'
+    )
+    .run(new Date().toISOString(), sessionId, userId);
+  return res.changes > 0;
+}
+
+export function revokeAllUserSessions(userId: string): void {
+  db.prepare(
+    'UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL'
+  ).run(new Date().toISOString(), userId);
+}
