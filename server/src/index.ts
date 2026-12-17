@@ -1,0 +1,138 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import cookieParser from 'cookie-parser';
+import rateLimit from 'express-rate-limit';
+import { config } from './config.js';
+import { initDatabase } from './db.js';
+import { attachUser } from './security.js';
+import { authRouter } from './routes/auth.js';
+import { marketsRouter } from './routes/markets.js';
+import { connectionsRouter } from './routes/connections.js';
+import { alertsRouter } from './routes/alerts.js';
+import { backtestRouter } from './routes/backtest.js';
+import { paperRouter } from './routes/paper.js';
+import { subscriptionsRouter } from './routes/subscriptions.js';
+import { watchlistRouter } from './routes/watchlist.js';
+import { layoutsRouter } from './routes/layouts.js';
+import { drawingsRouter } from './routes/drawings.js';
+import { indicatorConfigsRouter } from './routes/indicatorConfigs.js';
+import { journalRouter } from './routes/journal.js';
+import { newsRouter } from './routes/news.js';
+import { adminRouter } from './routes/admin.js';
+import {
+  httpsEnforcementMiddleware,
+  logStructured,
+  telemetryMiddleware,
+  validateSecurityEnvironment,
+} from './services/monitoring.js';
+import { attachWebSocketServer } from './wsServer.js';
+
+initDatabase();
+
+const envValidation = validateSecurityEnvironment();
+if (!envValidation.valid) {
+  throw new Error(`Security environment check failed: ${envValidation.errors.join(' ')}`);
+}
+
+export const app = express();
+
+app.set('trust proxy', config.security.trustProxyHops);
+
+app.use(httpsEnforcementMiddleware);
+app.use(
+  helmet({
+    contentSecurityPolicy: false, // Allow Vite/Lightweight Charts inline styles cleanly in dev/local
+    hsts: config.security.enforceHttps
+      ? { maxAge: 31536000, includeSubDomains: true, preload: true }
+      : false,
+  })
+);
+app.use(telemetryMiddleware);
+app.use(
+  cors({
+    origin: config.clientOrigin,
+    credentials: true,
+  })
+);
+app.use(
+  express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  })
+);
+app.use(cookieParser());
+app.use(
+  rateLimit({
+    windowMs: 60 * 1000,
+    limit: 240,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+  })
+);
+app.use(attachUser);
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'TradePilot API',
+    mode: 'ANALYSIS_ALERTS_AND_PAPER_TRADING_ONLY',
+    automaticLiveExecution: false,
+    httpsEnforced: config.security.enforceHttps,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.use('/api/auth', authRouter);
+app.use('/api/admin', adminRouter);
+app.use('/api/markets', marketsRouter);
+app.use('/api/connections', connectionsRouter);
+app.use('/api/alerts', alertsRouter);
+app.use('/api/backtest', backtestRouter);
+app.use('/api/paper', paperRouter);
+app.use('/api/subscriptions', subscriptionsRouter);
+app.use('/api/watchlist', watchlistRouter);
+app.use('/api/layouts', layoutsRouter);
+app.use('/api/drawings', drawingsRouter);
+app.use('/api/indicator-configs', indicatorConfigsRouter);
+app.use('/api/journal', journalRouter);
+app.use('/api/markets/news', newsRouter);
+
+const clientDist = path.resolve(process.cwd(), '../client/dist');
+if (fs.existsSync(clientDist)) {
+  app.use(express.static(clientDist));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) return next();
+    res.sendFile(path.join(clientDist, 'index.html'));
+  });
+}
+
+app.use(
+  (
+    err: Error,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    console.error('[TradePilot Error]', err.message);
+    logStructured('error', 'UNHANDLED_API_ERROR', { message: err.message });
+    res.status(500).json({ error: 'Internal server error' });
+  }
+);
+
+const server = http.createServer(app);
+const cleanupWs = attachWebSocketServer(server);
+
+server.listen(config.port, () => {
+  console.log(`TradePilot API + WS listening on http://localhost:${config.port}`);
+});
+
+process.on('SIGINT', () => {
+  cleanupWs();
+  server.close(() => process.exit(0));
+});
