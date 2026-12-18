@@ -200,7 +200,14 @@ export function IndicatorPane({
         horzLines: { color: isDark ? 'rgba(30,41,59,0.4)' : 'rgba(203,213,225,0.5)' },
       },
       rightPriceScale: { borderColor: isDark ? '#1E293B' : '#CBD5E1' },
-      timeScale: { borderColor: isDark ? '#1E293B' : '#CBD5E1', timeVisible: true },
+      handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+      handleScale: { axisPressedMouseMove: { time: true, price: true }, mouseWheel: false, pinch: true },
+      timeScale: {
+        borderColor: isDark ? '#1E293B' : '#CBD5E1',
+        timeVisible: true,
+        barSpacing: 7.5,
+        minBarSpacing: 0.8,
+      },
       width: container.clientWidth,
       height: 120,
     });

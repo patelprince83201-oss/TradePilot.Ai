@@ -45,15 +45,24 @@ export function ProfileSettingsView({
   const [linkMobileOtp, setLinkMobileOtp] = useState('');
   const [linkMobileStep, setLinkMobileStep] = useState<'INPUT' | 'OTP'>('INPUT');
 
+  const [smsOtpEnabled, setSmsOtpEnabled] = useState(false);
+
   const [securityMsg, setSecurityMsg] = useState('');
   const [securityErr, setSecurityErr] = useState('');
 
   async function loadSecurityData() {
     if (!user) return;
     try {
-      const [sRes, aRes] = await Promise.all([api.getSessions(), api.getAuditLogs()]);
+      const [sRes, aRes, capRes] = await Promise.all([
+        api.getSessions(),
+        api.getAuditLogs(),
+        api.getAuthCapabilities().catch(() => null),
+      ]);
       setSessions(sRes.sessions);
       setAuditLogs(aRes.logs);
+      if (capRes) {
+        setSmsOtpEnabled(Boolean(capRes.smsOtpEnabled));
+      }
     } catch {
       // Ignore
     }
@@ -185,7 +194,7 @@ export function ProfileSettingsView({
                   {user.mobile && user.mobileVerified
                     ? `${user.mobile} ✓ Verified`
                     : user.mobile
-                      ? `${user.mobile} (Demo / Unverified)`
+                      ? `${user.mobile} (Unverified)`
                       : 'Not linked'}
                 </span>
               </div>
@@ -344,7 +353,7 @@ export function ProfileSettingsView({
               </form>
             )}
 
-            {!user.mobileVerified && (
+            {!user.mobileVerified && smsOtpEnabled && (
               <form
                 onSubmit={linkMobileStep === 'INPUT' ? handleSendLinkMobile : handleVerifyLinkMobile}
                 className="rounded-lg border tp-border tp-inset p-3 space-y-2"

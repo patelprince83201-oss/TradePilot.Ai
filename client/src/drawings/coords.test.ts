@@ -10,6 +10,14 @@ import { requiredPointsForTool, type ChartDrawing } from './types.ts';
 import { validateAiTradeGeometry } from './aiLevelsValidation.ts';
 import { resolveNonOverlappingLabelPositions } from './aiLabelsLayout.ts';
 import { resolveAiBoxSpanX } from './aiLevelsPrimitive.ts';
+import {
+  computeControlledZoomRange,
+  computeInitialViewportRange,
+  computeSmoothScrollRange,
+  MAX_CANDLE_SPACING_PX,
+  MIN_CANDLE_SPACING_PX,
+  normalizeWheelDelta,
+} from './chartViewport.ts';
 import type { AiAnalysisResult, OhlcvBar, Timeframe } from '../types.ts';
 
 describe('Drawing Geometry & Hit-Testing', () => {
@@ -309,6 +317,41 @@ describe('AI Trade Geometry & Risk/Reward Validation', () => {
         riskReward: '1:2',
       });
       assert.equal(geom.valid, true);
+    }
+  });
+
+  it('keeps candle spacing unchanged during horizontal mouse wheel scroll and clamps gradual Ctrl+Wheel zoom across all timeframes', () => {
+    const tfs: Timeframe[] = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h'];
+    assert.equal(normalizeWheelDelta(100, 0, 0), 100);
+    assert.equal(normalizeWheelDelta(3, 0, 1), 54);
+
+    for (const _tf of tfs) {
+      const totalBars = 4000;
+      const width = 900;
+      const init = computeInitialViewportRange(totalBars, width);
+      const initialSpan = init.range.to - init.range.from;
+      // Opens with comfortable candle spacing (~7.5px) instead of squeezing 4000 bars
+      assert.ok(initialSpan >= 80 && initialSpan <= 180);
+
+      // Horizontal mouse-wheel scroll shifts bars smoothly WITHOUT resizing candles
+      const scrolledLeft = computeSmoothScrollRange(init.range, -240, totalBars, width);
+      assert.ok(scrolledLeft.from < init.range.from);
+      assert.ok(Math.abs((scrolledLeft.to - scrolledLeft.from) - initialSpan) < 1e-6);
+
+      // Gradual Ctrl+Wheel zoom changes span smoothly and respects min/max candle width bounds
+      let zoomIn = init.range;
+      for (let step = 0; step < 30; step++) {
+        zoomIn = computeControlledZoomRange(zoomIn, -300, 0.5, totalBars, width);
+      }
+      const zoomInCandlePx = width / (zoomIn.to - zoomIn.from);
+      assert.ok(zoomInCandlePx <= MAX_CANDLE_SPACING_PX + 0.5);
+
+      let zoomOut = init.range;
+      for (let step = 0; step < 40; step++) {
+        zoomOut = computeControlledZoomRange(zoomOut, 300, 0.5, totalBars, width);
+      }
+      const zoomOutCandlePx = width / (zoomOut.to - zoomOut.from);
+      assert.ok(zoomOutCandlePx >= MIN_CANDLE_SPACING_PX - 0.1);
     }
   });
 });

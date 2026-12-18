@@ -10,6 +10,8 @@
     "test": "npm --prefix server test && npx --prefix server tsx --test client/src/drawings/coords.test.ts client/src/indicators/engine.test.ts client/src/utils/webOtp.test.ts"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12",
     "concurrently": "^9.1.2"
   }
 }
