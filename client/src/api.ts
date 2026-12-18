@@ -73,8 +73,8 @@ export const api = {
   getAuthCapabilities: () =>
     request<{
       ok: boolean;
-      emailOtpPrimary: 'GMAIL_SMTP';
-      emailSmtpConfigured: boolean;
+      emailOtpPrimary: 'RESEND_HTTPS';
+      emailConfigured: boolean;
       smsOtpEnabled: boolean;
       smsProviderActive: 'msg91' | 'twilio' | 'none';
       demoLoginEnabled: boolean;

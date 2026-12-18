@@ -58,8 +58,8 @@ export function validateSecurityEnvironment() {
         if (config.razorpay.allowDevSandbox) {
             errors.push('ALLOW_DEV_PAYMENT_SANDBOX cannot be enabled in production.');
         }
-        if (!config.authDelivery.smtpHost || !config.authDelivery.smtpUser || !config.authDelivery.smtpPass) {
-            warnings.push('Gmail SMTP credentials are not set; Email OTP requires SMTP_USER and SMTP_PASSWORD.');
+        if (!config.authDelivery.resendApiKey || !config.authDelivery.emailFrom) {
+            warnings.push('Resend email credentials (RESEND_API_KEY and verified EMAIL_FROM) are not configured.');
         }
         if (!config.razorpay.keyId || !config.razorpay.keySecret) {
             warnings.push('Razorpay live merchant keys are not set.');

@@ -199,16 +199,27 @@ authRouter.get('/capabilities', (_req, res) => {
     res.json({ ok: true, ...getAuthCapabilities() });
 });
 // ==========================================
-// OPTION A: EMAIL & PASSWORD REGISTRATION + GMAIL SMTP EMAIL OTP (PRIMARY)
+// OPTION A: EMAIL & PASSWORD REGISTRATION + RESEND HTTPS EMAIL OTP (PRIMARY)
 // ==========================================
 function shouldUseMsg91Widget() {
     if (hasMsg91WidgetTransportForTests())
         return true;
-    const { smtpHost, smtpUser, smtpPass } = config.authDelivery;
-    // Always keep real Gmail SMTP as primary when configured
-    if (smtpHost && smtpUser && smtpPass)
+    if (config.authDelivery.resendApiKey)
         return false;
     return isMsg91EmailWidgetConfigured();
+}
+function getOtpDeliveryErrorStatus(msg) {
+    if (msg.includes('wait') || msg.includes('Maximum OTP') || msg.toLowerCase().includes('rate limit')) {
+        return 429;
+    }
+    if (msg.includes('not configured') ||
+        msg.includes('disabled on this server') ||
+        msg.includes('EMAIL_FROM') ||
+        msg.includes('not verified') ||
+        msg.includes('sandbox sender')) {
+        return 503;
+    }
+    return 502;
 }
 authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
     const parsed = emailRegisterSchema.safeParse(req.body);
@@ -287,14 +298,14 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
     }
     catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to deliver verification email.';
-        const status = msg.includes('wait') || msg.includes('Maximum OTP') ? 429 : 502;
+        const status = getOtpDeliveryErrorStatus(msg);
         recordSecurityAudit({
             userId: null,
             eventType: 'OTP_DELIVERY_FAILED',
             identifierMasked: maskIdentifier('email', email),
             ...meta,
             success: false,
-            detail: `Email OTP send failed via ${useMsg91 ? 'MSG91_WIDGET' : 'SMTP'}`,
+            detail: `Email OTP send failed via ${useMsg91 ? 'MSG91_WIDGET' : 'RESEND_HTTPS'}`,
         });
         res.status(status).json({ error: msg });
         return;
@@ -321,7 +332,7 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
        risk_reasons_json = excluded.risk_reasons_json,
        hold_free_credits = excluded.hold_free_credits,
        expires_at = excluded.expires_at,
-       updated_at = excluded.updated_at`).run(email, canonicalEmail, parsed.data.name, passwordHash, useMsg91 ? 'msg91_widget' : 'smtp', reqId, (existingPending?.resend_count ?? 0) + 1, nowIso, expiresAt, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), risk.holdFreeCredits ? 1 : 0, pendingExpiresAt, nowIso);
+       updated_at = excluded.updated_at`).run(email, canonicalEmail, parsed.data.name, passwordHash, useMsg91 ? 'msg91_widget' : 'resend', reqId, (existingPending?.resend_count ?? 0) + 1, nowIso, expiresAt, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), risk.holdFreeCredits ? 1 : 0, pendingExpiresAt, nowIso);
     res.status(201).json({
         ok: true,
         requiresVerification: true,
@@ -591,7 +602,7 @@ authRouter.post('/email/resend-otp', otpSendLimiter, async (req, res) => {
     }
     catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to resend OTP.';
-        res.status(msg.includes('wait') || msg.includes('Maximum OTP') ? 429 : 502).json({ error: msg });
+        res.status(getOtpDeliveryErrorStatus(msg)).json({ error: msg });
     }
 });
 authRouter.post('/email/send-otp', otpSendLimiter, async (req, res) => {
@@ -632,7 +643,7 @@ authRouter.post('/email/send-otp', otpSendLimiter, async (req, res) => {
     }
     catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to send OTP.';
-        res.status(msg.includes('wait') || msg.includes('Maximum OTP') ? 429 : 502).json({ error: msg });
+        res.status(getOtpDeliveryErrorStatus(msg)).json({ error: msg });
     }
 });
 authRouter.post('/email/verify-otp', authStrictLimiter, (req, res) => {
@@ -1399,7 +1410,7 @@ authRouter.post('/login', authStrictLimiter, (req, res) => {
     res.json({ user: getUserProfile(row.id), token });
 });
 // ==========================================
-// LOGIN VIA REAL GMAIL SMTP EMAIL OTP (PRIMARY OTP LOGIN)
+// LOGIN VIA HTTPS EMAIL OTP (RESEND PRIMARY)
 // ==========================================
 authRouter.post('/email/login/send-otp', otpSendLimiter, async (req, res) => {
     const parsed = emailOtpSchema.safeParse(req.body);
@@ -1470,12 +1481,7 @@ authRouter.post('/email/login/send-otp', otpSendLimiter, async (req, res) => {
     }
     catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to send login verification email.';
-        const status = msg.includes('wait') || msg.includes('Maximum OTP')
-            ? 429
-            : msg.includes('not configured')
-                ? 503
-                : 502;
-        res.status(status).json({ error: msg });
+        res.status(getOtpDeliveryErrorStatus(msg)).json({ error: msg });
     }
 });
 authRouter.post('/email/login/verify-otp', authStrictLimiter, (req, res) => {
@@ -1617,12 +1623,7 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
     }
     catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to send reset OTP.';
-        const status = msg.includes('wait') || msg.includes('Maximum OTP')
-            ? 429
-            : msg.includes('not configured') || msg.includes('disabled')
-                ? 503
-                : 502;
-        res.status(status).json({ error: msg });
+        res.status(getOtpDeliveryErrorStatus(msg)).json({ error: msg });
     }
 });
 authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) => {
