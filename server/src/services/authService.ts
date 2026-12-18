@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import nodemailer from 'nodemailer';
+import { Resend } from 'resend';
 import { config } from '../config.js';
 import { db } from '../db.js';
 import {
@@ -100,6 +100,7 @@ export function recordSecurityAudit(params: {
 
 export interface OtpTestTransport {
   sendEmail?: (mail: { from: string; to: string; subject: string; text: string; html: string; otp: string; purpose: OtpPurpose }) => Promise<void>;
+  resendSend?: (params: { apiKey: string; from: string; to: string[]; subject: string; text: string; html: string; otp: string; purpose: OtpPurpose }) => Promise<{ data: { id: string } | null; error: { message: string; name?: string; statusCode?: number | null } | null }>;
   sendSms?: (sms: { to: string; otp: string; purpose: OtpPurpose }) => Promise<void>;
   msg91SmsSend?: (params: { url: string; mobile: string; templateId: string; otp: string; sender?: string; webOtpDomain?: string; otpExpiry: number; headers: Record<string, string> }) => Promise<{ ok: boolean; status: number; body: Record<string, unknown> }>;
 }
@@ -110,12 +111,73 @@ export function setOtpTestTransportForTests(transport: OtpTestTransport | null):
   otpTestTransport = transport;
 }
 
+const UNVERIFIABLE_FREE_SENDER_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'yahoo.co.in',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+]);
+
+export function validateResendSender(emailFrom: string): { valid: true; sender: string; address: string; domain: string } | { valid: false; error: string } {
+  const cleaned = emailFrom.trim();
+  if (!cleaned) {
+    return {
+      valid: false,
+      error:
+        'EMAIL_FROM is not configured on the server. Set EMAIL_FROM to a verified Resend sender address (e.g. "TradePilot Security <noreply@yourdomain.com>").',
+    };
+  }
+  const bracketMatch = cleaned.match(/<([^<>]+)>$/);
+  const address = (bracketMatch ? bracketMatch[1] : cleaned).trim().toLowerCase();
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(address)) {
+    return {
+      valid: false,
+      error: 'EMAIL_FROM format is invalid. Use "TradePilot Security <noreply@yourdomain.com>" or "noreply@yourdomain.com".',
+    };
+  }
+  const domain = address.split('@')[1] || '';
+  if (domain.endsWith('.local')) {
+    return {
+      valid: false,
+      error: 'EMAIL_FROM uses an unverified .local placeholder domain. Set EMAIL_FROM to your verified Resend domain.',
+    };
+  }
+  if (UNVERIFIABLE_FREE_SENDER_DOMAINS.has(domain)) {
+    return {
+      valid: false,
+      error: `EMAIL_FROM cannot use @${domain} because free consumer email domains cannot be domain-verified in Resend. Use an address on your verified Resend domain.`,
+    };
+  }
+  return { valid: true, sender: cleaned, address, domain };
+}
+
+function formatResendProviderError(errObj: { message?: string; statusCode?: number | null; name?: string } | null | undefined): string {
+  const rawMsg = errObj?.message?.trim() || 'Resend email API request failed.';
+  const lower = rawMsg.toLowerCase();
+  if (lower.includes('domain is not verified') || lower.includes('verify a domain')) {
+    return 'Email sender domain is not verified in Resend. Verify your sending domain in Resend and configure EMAIL_FROM on that domain.';
+  }
+  if (lower.includes('only send testing emails to your own email')) {
+    return 'Resend sandbox sender (onboarding@resend.dev) can only email your Resend account owner address. Verify a sending domain in Resend and set EMAIL_FROM to send OTPs to all users.';
+  }
+  if (errObj?.statusCode === 401 || lower.includes('api key is invalid')) {
+    return 'Email provider authentication failed on the server. Verify RESEND_API_KEY configuration.';
+  }
+  if (errObj?.statusCode === 429 || lower.includes('rate limit')) {
+    return 'Email delivery rate limit temporarily reached. Please wait a moment and try again.';
+  }
+  return `Unable to deliver verification email via HTTPS API: ${rawMsg}`;
+}
+
 async function deliverEmailOtp(
   email: string,
   otp: string,
   purpose: OtpPurpose
-): Promise<{ deliveryMode: 'GMAIL_SMTP' | 'TEST_TRANSPORT' }> {
-  const { smtpHost, smtpPort, smtpUser, smtpPass, smtpFrom } = config.authDelivery;
+): Promise<{ deliveryMode: 'RESEND_HTTPS' | 'TEST_TRANSPORT' }> {
+  const { resendApiKey, emailFrom } = config.authDelivery;
   const purposeLabel = purpose.replace(/_/g, ' ');
   const subject = `TradePilot Verification Code (${purposeLabel})`;
   const text = `Your TradePilot verification code is ${otp}. This code expires in 5 minutes. Never share this code with anyone.`;
@@ -126,9 +188,30 @@ async function deliverEmailOtp(
     <p style="margin:16px 0 0;font-size:12px;color:#64748b;">Sent to ${email}. This OTP expires in <strong>5 minutes</strong>.</p>
   </div>`;
 
+  if (otpTestTransport?.resendSend) {
+    const senderCheck = validateResendSender(emailFrom || 'TradePilot Security <noreply@tradepilot.test>');
+    if (!senderCheck.valid) {
+      throw new Error(senderCheck.error);
+    }
+    const resp = await otpTestTransport.resendSend({
+      apiKey: resendApiKey || 're_test_key',
+      from: senderCheck.sender,
+      to: [email],
+      subject,
+      text,
+      html,
+      otp,
+      purpose,
+    });
+    if (resp.error || !resp.data?.id) {
+      throw new Error(formatResendProviderError(resp.error));
+    }
+    return { deliveryMode: 'RESEND_HTTPS' };
+  }
+
   if (otpTestTransport?.sendEmail) {
     await otpTestTransport.sendEmail({
-      from: smtpFrom,
+      from: emailFrom || 'TradePilot Security <noreply@tradepilot.test>',
       to: email,
       subject,
       text,
@@ -139,35 +222,36 @@ async function deliverEmailOtp(
     return { deliveryMode: 'TEST_TRANSPORT' };
   }
 
-  if (!smtpHost || !smtpUser || !smtpPass) {
+  if (!resendApiKey) {
     throw new Error(
-      'Gmail SMTP email delivery is not configured on the server. Set SMTP_HOST=smtp.gmail.com, SMTP_USER, and SMTP_PASSWORD (Gmail App Password) in .env.'
+      'Email OTP service (Resend) is not configured on the server. Set RESEND_API_KEY and EMAIL_FROM in your environment variables.'
     );
   }
 
-  const transporter = nodemailer.createTransport({
-    host: smtpHost,
-    port: smtpPort,
-    secure: smtpPort === 465,
-    ...(smtpPort !== 465 ? { requireTLS: true } : {}),
-    auth: { user: smtpUser, pass: smtpPass },
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
-  });
+  const senderCheck = validateResendSender(emailFrom);
+  if (!senderCheck.valid) {
+    throw new Error(senderCheck.error);
+  }
 
+  const resend = new Resend(resendApiKey);
   try {
-    await transporter.sendMail({
-      from: smtpFrom,
-      to: email,
+    const { data, error } = await resend.emails.send({
+      from: senderCheck.sender,
+      to: [email],
       subject,
       text,
       html,
     });
-    return { deliveryMode: 'GMAIL_SMTP' };
+    if (error || !data?.id) {
+      throw new Error(formatResendProviderError(error));
+    }
+    return { deliveryMode: 'RESEND_HTTPS' };
   } catch (err) {
-    const reason = err instanceof Error ? err.message : 'SMTP delivery failed';
-    throw new Error(`Failed to send verification OTP email via SMTP: ${reason}`);
+    if (err instanceof Error && (err.message.startsWith('Email ') || err.message.startsWith('EMAIL_FROM') || err.message.startsWith('Resend ') || err.message.startsWith('Unable to deliver verification email'))) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : 'HTTPS request failed';
+    throw new Error(`Unable to deliver verification email via Resend HTTPS API: ${reason}`);
   }
 }
 
@@ -314,8 +398,8 @@ export async function verifyFirebasePhoneToken(
 }
 
 export interface AuthCapabilities {
-  emailOtpPrimary: 'GMAIL_SMTP';
-  emailSmtpConfigured: boolean;
+  emailOtpPrimary: 'RESEND_HTTPS';
+  emailConfigured: boolean;
   smsOtpEnabled: boolean;
   smsProviderActive: 'msg91' | 'twilio' | 'none';
   demoLoginEnabled: boolean;
@@ -326,9 +410,8 @@ export interface AuthCapabilities {
 
 export function getAuthCapabilities(): AuthCapabilities {
   const {
-    smtpHost,
-    smtpUser,
-    smtpPass,
+    resendApiKey,
+    emailFrom,
     smsEnabledEnv,
     smsProvider,
     msg91AuthKey,
@@ -338,8 +421,10 @@ export function getAuthCapabilities(): AuthCapabilities {
     twilioFromNumber,
   } = config.authDelivery;
   const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
-  const emailSmtpConfigured = Boolean(
-    otpTestTransport?.sendEmail || (smtpHost && smtpUser && smtpPass)
+  const emailConfigured = Boolean(
+    otpTestTransport?.resendSend ||
+      otpTestTransport?.sendEmail ||
+      (resendApiKey && validateResendSender(emailFrom).valid)
   );
   const explicitlyDisabled =
     smsEnabledEnv === 'false' || smsProvider === 'none' || smsProvider === 'disabled';
@@ -366,8 +451,8 @@ export function getAuthCapabilities(): AuthCapabilities {
   }
 
   return {
-    emailOtpPrimary: 'GMAIL_SMTP',
-    emailSmtpConfigured,
+    emailOtpPrimary: 'RESEND_HTTPS',
+    emailConfigured,
     smsOtpEnabled: smsProviderActive !== 'none',
     smsProviderActive,
     demoLoginEnabled: !isProdRuntime && process.env.ALLOW_DEV_DEMO_LOGIN !== 'false',

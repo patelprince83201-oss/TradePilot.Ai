@@ -172,21 +172,9 @@ export const config = {
     // 11. EMAIL AND SMS OTP CONFIGURATION
     // ========================================
     authDelivery: {
-        smtpHost: process.env.SMTP_HOST?.trim() ||
-            (process.env.SMTP_USER?.trim().toLowerCase().endsWith('@gmail.com') ||
-                process.env.SMTP_USER?.trim().toLowerCase().endsWith('@googlemail.com'))
-            ? (process.env.SMTP_HOST?.trim() || 'smtp.gmail.com')
-            : '',
-        smtpPort: Number(process.env.SMTP_PORT || 587),
-        smtpUser: process.env.SMTP_USER?.trim() || '',
-        smtpPass: process.env.SMTP_PASSWORD?.trim() ||
-            process.env.SMTP_PASS?.trim() ||
-            '',
-        smtpFrom: process.env.EMAIL_FROM?.trim() ||
-            process.env.SMTP_FROM?.trim() ||
-            (process.env.SMTP_USER?.trim()
-                ? `TradePilot Security <${process.env.SMTP_USER.trim()}>`
-                : 'TradePilot Security <no-reply@tradepilot.local>'),
+        // Primary HTTPS email provider (Resend API over port 443 — compatible with Render Free Web Services)
+        resendApiKey: process.env.RESEND_API_KEY?.trim() || '',
+        emailFrom: process.env.EMAIL_FROM?.trim() || '',
         smsEnabledEnv: process.env.SMS_ENABLED?.trim().toLowerCase() ||
             process.env.SMS_OTP_ENABLED?.trim().toLowerCase() ||
             '',

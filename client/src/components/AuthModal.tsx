@@ -815,7 +815,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
           </form>
         )}
 
-        {/* SIGN IN: EMAIL OTP (Gmail SMTP Primary) */}
+        {/* SIGN IN: EMAIL OTP (HTTPS Primary) */}
         {tab === 'LOGIN_EMAIL_OTP' && (
           <form
             onSubmit={step === 'START' ? handleSendEmailLoginOtp : handleVerifyEmailLoginOtp}

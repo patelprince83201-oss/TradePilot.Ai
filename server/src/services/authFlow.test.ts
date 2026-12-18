@@ -8,7 +8,7 @@ import { db, initDatabase } from '../db.js';
 import { checkAnalysisAccess } from '../middleware/rbac.js';
 import { authRouter } from '../routes/auth.js';
 import { attachUser } from '../security.js';
-import { OTP_EXPIRY_SECONDS, setOtpTestTransportForTests } from './authService.js';
+import { OTP_EXPIRY_SECONDS, setOtpTestTransportForTests, validateResendSender } from './authService.js';
 import { setMsg91WidgetTransportForTests } from './msg91Widget.js';
 
 describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () => {
@@ -524,25 +524,50 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
     }
   });
 
-  it('supports Gmail SMTP Email OTP primary flow (register, Email OTP login, forgot/reset password), disables SMS cleanly when unconfigured, and blocks demo mode in production', async () => {
+  it('supports Resend HTTPS Email OTP primary flow (register, Email OTP login, forgot/reset password), validates verified senders, disables SMS cleanly, and blocks demo mode in production', async () => {
     const prevNodeEnv = process.env.NODE_ENV;
     const prevDemoEnv = process.env.MOBILE_OTP_DEMO_MODE;
     const prevMsg91Key = process.env.MSG91_AUTH_KEY;
     const prevMsg91Template = process.env.MSG91_TEMPLATE_ID;
 
-    // Disable MSG91 widget & SMS test transport to prove Email OTP + optional SMS work without MSG91
+    const resendCalls: Array<{ from: string; to: string[]; otp: string; purpose: string }> = [];
+    let simulateUnverifiedDomain = false;
+
+    // Validate sender domain restrictions before sending via Resend
+    assert.equal(validateResendSender('').valid, false);
+    assert.equal(validateResendSender('TradePilot <admin@gmail.com>').valid, false);
+    assert.equal(validateResendSender('TradePilot <no-reply@tradepilot.local>').valid, false);
+    assert.equal(validateResendSender('TradePilot Security <noreply@tradepilot.ai>').valid, true);
+
+    // Disable MSG91 widget & SMS test transport; capture Resend SDK HTTPS calls
     setMsg91WidgetTransportForTests(null);
     setOtpTestTransportForTests({
-      sendEmail: async (mail) => {
-        deliveredEmails.push({ to: mail.to, otp: mail.otp });
+      resendSend: async (params) => {
+        if (simulateUnverifiedDomain) {
+          return {
+            data: null,
+            error: {
+              message: 'The example.com domain is not verified.',
+              name: 'validation_error',
+              statusCode: 403,
+            },
+          };
+        }
+        resendCalls.push({
+          from: params.from,
+          to: params.to,
+          otp: params.otp,
+          purpose: params.purpose,
+        });
+        return { data: { id: `re_msg_${crypto.randomUUID().slice(0, 8)}` }, error: null };
       },
     });
 
     const suffix = crypto.randomUUID().slice(0, 8);
-    const gmail = `smtp.primary.${suffix}@gmail.com`;
-    createdIdentifiers.push(gmail);
-    const initialPw = 'GmailPrimary#2026!';
-    const resetPw = 'GmailReset#2027!';
+    const userGmail = `resend.primary.${suffix}@gmail.com`;
+    createdIdentifiers.push(userGmail);
+    const initialPw = 'ResendPrimary#2026!';
+    const resetPw = 'ResendReset#2027!';
 
     try {
       process.env.NODE_ENV = 'production';
@@ -550,10 +575,11 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
       delete process.env.MSG91_AUTH_KEY;
       delete process.env.MSG91_TEMPLATE_ID;
 
-      // 1. Capabilities cleanly show SMS disabled (no backend crash) and demo disabled in production
+      // 1. Capabilities cleanly show RESEND_HTTPS primary, SMS disabled (no crash), and demo disabled in production
       const capRes = await req('GET', '/api/auth/capabilities');
       assert.equal(capRes.status, 200);
-      assert.equal(capRes.data.emailOtpPrimary, 'GMAIL_SMTP');
+      assert.equal(capRes.data.emailOtpPrimary, 'RESEND_HTTPS');
+      assert.equal(capRes.data.emailConfigured, true);
       assert.equal(capRes.data.smsOtpEnabled, false);
       assert.equal(capRes.data.demoLoginEnabled, false);
       assert.equal(capRes.data.demoOtpPreviewEnabled, false);
@@ -571,43 +597,57 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
       assert.equal(smsSend.data.code, 'SMS_DISABLED');
       assert.equal(smsSend.data.demoOtp, undefined);
 
-      // 3. Primary Email Registration via SMTP OTP (never returns OTP in API response)
-      deliveredEmails.length = 0;
+      // 3. Resend verified-domain rejection returns clear 503 without creating user rows
+      simulateUnverifiedDomain = true;
+      const failReg = await req('POST', '/api/auth/email/register', {
+        body: { name: 'Resend Trader', email: userGmail, password: initialPw, confirmPassword: initialPw },
+      });
+      assert.equal(failReg.status, 503);
+      assert.match(failReg.data.error, /not verified in Resend/i);
+      assert.equal(db.prepare('SELECT id FROM users WHERE email = ?').get(userGmail), undefined);
+      simulateUnverifiedDomain = false;
+
+      // 4. Primary Email Registration via Resend HTTPS OTP goes directly to entered Gmail address & never exposes OTP
+      resendCalls.length = 0;
       const regRes = await req('POST', '/api/auth/email/register', {
-        body: { name: 'Gmail Trader', email: gmail, password: initialPw, confirmPassword: initialPw },
+        body: { name: 'Resend Trader', email: userGmail, password: initialPw, confirmPassword: initialPw },
       });
       assert.equal(regRes.status, 201);
-      assert.equal(deliveredEmails.length, 1);
-      const regOtp = deliveredEmails[0].otp;
+      assert.equal(regRes.data.deliveryMode, 'RESEND_HTTPS');
+      assert.equal(resendCalls.length, 1);
+      assert.deepEqual(resendCalls[0].to, [userGmail]);
+      const regOtp = resendCalls[0].otp;
       assert.match(regOtp, /^\d{6}$/);
       assert.equal(regRes.rawText.includes(regOtp), false);
       assert.equal(regRes.data.demoOtp, undefined);
-      assert.equal(db.prepare('SELECT id FROM users WHERE email = ?').get(gmail), undefined);
+      assert.equal(db.prepare('SELECT id FROM users WHERE email = ?').get(userGmail), undefined);
 
       const actRes = await req('POST', '/api/auth/email/activate', {
-        body: { email: gmail, otp: regOtp },
+        body: { email: userGmail, otp: regOtp },
       });
       assert.equal(actRes.status, 200);
       assert.equal(actRes.data.user.emailVerified, true);
       createdUserIds.push(actRes.data.user.id);
 
-      // 4. Sign In via Email OTP (rejects wrong OTP, blocks replay, signs in cleanly)
-      deliveredEmails.length = 0;
+      // 5. Sign In via Resend Email OTP (exact recipient, rejects wrong OTP, blocks replay, signs in cleanly)
+      resendCalls.length = 0;
       const loginOtpSend = await req('POST', '/api/auth/email/login/send-otp', {
-        body: { email: gmail },
+        body: { email: userGmail },
       });
       assert.equal(loginOtpSend.status, 200);
-      assert.equal(deliveredEmails.length, 1);
-      const loginOtp = deliveredEmails[0].otp;
+      assert.equal(loginOtpSend.data.deliveryMode, 'RESEND_HTTPS');
+      assert.equal(resendCalls.length, 1);
+      assert.deepEqual(resendCalls[0].to, [userGmail]);
+      const loginOtp = resendCalls[0].otp;
       assert.equal(loginOtpSend.rawText.includes(loginOtp), false);
 
       const wrongLoginOtp = await req('POST', '/api/auth/email/login/verify-otp', {
-        body: { email: gmail, otp: '000000' },
+        body: { email: userGmail, otp: '000000' },
       });
       assert.equal(wrongLoginOtp.status, 400);
 
       const okLoginOtp = await req('POST', '/api/auth/email/login/verify-otp', {
-        body: { email: gmail, otp: loginOtp, rememberMe: true },
+        body: { email: userGmail, otp: loginOtp, rememberMe: true },
       });
       assert.equal(okLoginOtp.status, 200);
       assert.ok(okLoginOtp.data.token);
@@ -615,22 +655,24 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
       const firstSessionToken = okLoginOtp.data.token as string;
 
       const replayLoginOtp = await req('POST', '/api/auth/email/login/verify-otp', {
-        body: { email: gmail, otp: loginOtp },
+        body: { email: userGmail, otp: loginOtp },
       });
       assert.equal(replayLoginOtp.status, 400);
 
-      // 5. Forgot Password + Reset Password via Email OTP (revokes prior sessions & updates bcrypt hash)
-      deliveredEmails.length = 0;
+      // 6. Forgot Password + Reset Password via Resend Email OTP (revokes prior sessions & updates bcrypt hash)
+      resendCalls.length = 0;
       const forgotSend = await req('POST', '/api/auth/forgot-password/send-otp', {
-        body: { channel: 'email', identifier: gmail },
+        body: { channel: 'email', identifier: userGmail },
       });
       assert.equal(forgotSend.status, 200);
-      assert.equal(deliveredEmails.length, 1);
-      const resetOtp = deliveredEmails[0].otp;
+      assert.equal(forgotSend.data.deliveryMode, 'RESEND_HTTPS');
+      assert.equal(resendCalls.length, 1);
+      assert.deepEqual(resendCalls[0].to, [userGmail]);
+      const resetOtp = resendCalls[0].otp;
       assert.equal(forgotSend.rawText.includes(resetOtp), false);
 
       const resetRes = await req('POST', '/api/auth/forgot-password/reset', {
-        body: { channel: 'email', identifier: gmail, otp: resetOtp, newPassword: resetPw },
+        body: { channel: 'email', identifier: userGmail, otp: resetOtp, newPassword: resetPw },
       });
       assert.equal(resetRes.status, 200);
 
@@ -638,7 +680,7 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
       assert.equal(oldSessionMe.status, 401);
 
       const newPwLogin = await req('POST', '/api/auth/login', {
-        body: { email: gmail, password: resetPw },
+        body: { email: userGmail, password: resetPw },
       });
       assert.equal(newPwLogin.status, 200);
     } finally {
