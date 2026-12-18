@@ -288,11 +288,12 @@ authRouter.get('/capabilities', (_req, res) => {
 });
 
 // ==========================================
-// OPTION A: EMAIL & PASSWORD REGISTRATION + RESEND HTTPS EMAIL OTP (PRIMARY)
+// OPTION A: EMAIL & PASSWORD REGISTRATION + GMAIL SMTP / RESEND EMAIL OTP (PRIMARY)
 // ==========================================
 function shouldUseMsg91Widget(): boolean {
   if (hasMsg91WidgetTransportForTests()) return true;
-  if (getLiveEmailDeliveryConfig().resendApiKey) return false;
+  const emailCfg = getLiveEmailDeliveryConfig();
+  if (emailCfg.emailProvider === 'smtp' || emailCfg.resendApiKey) return false;
   return isMsg91EmailWidgetConfigured();
 }
 
@@ -304,6 +305,7 @@ function getOtpDeliveryErrorStatus(msg: string): number {
     msg.includes('not configured') ||
     msg.includes('disabled on this server') ||
     msg.includes('EMAIL_FROM') ||
+    msg.includes('SMTP_') ||
     msg.includes('not verified') ||
     msg.includes('sandbox sender')
   ) {
@@ -403,7 +405,7 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
       identifierMasked: maskIdentifier('email', email),
       ...meta,
       success: false,
-      detail: `Email OTP send failed via ${useMsg91 ? 'MSG91_WIDGET' : 'RESEND_HTTPS'}`,
+      detail: `Email OTP send failed via ${useMsg91 ? 'MSG91_WIDGET' : getLiveEmailDeliveryConfig().emailProvider.toUpperCase()}`,
     });
     res.status(status).json({ error: msg });
     return;
@@ -438,7 +440,7 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
     canonicalEmail,
     parsed.data.name,
     passwordHash,
-    useMsg91 ? 'msg91_widget' : 'resend',
+    useMsg91 ? 'msg91_widget' : getLiveEmailDeliveryConfig().emailProvider,
     reqId,
     (existingPending?.resend_count ?? 0) + 1,
     nowIso,

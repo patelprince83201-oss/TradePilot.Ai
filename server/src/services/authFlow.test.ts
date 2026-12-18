@@ -10,9 +10,12 @@ import { authRouter } from '../routes/auth.js';
 import { attachUser } from '../security.js';
 import {
   OTP_EXPIRY_SECONDS,
+  resetEmailStartupStatusForTests,
   resetResendStartupStatusForTests,
   setOtpTestTransportForTests,
   validateResendSender,
+  validateSmtpSender,
+  verifyEmailProviderOnStartup,
   verifyResendConfigurationOnStartup,
 } from './authService.js';
 import { validateSecurityEnvironment } from './monitoring.js';
@@ -536,6 +539,8 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
     const prevDemoEnv = process.env.MOBILE_OTP_DEMO_MODE;
     const prevMsg91Key = process.env.MSG91_AUTH_KEY;
     const prevMsg91Template = process.env.MSG91_TEMPLATE_ID;
+    const prevEmailProvider = process.env.EMAIL_PROVIDER;
+    const prevResendApiKeyTop = process.env.RESEND_API_KEY;
 
     const resendCalls: Array<{ from: string; to: string[]; otp: string; purpose: string }> = [];
     let simulateUnverifiedDomain = false;
@@ -578,6 +583,8 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
 
     try {
       process.env.NODE_ENV = 'production';
+      process.env.EMAIL_PROVIDER = 'resend';
+      process.env.RESEND_API_KEY = 're_live_valid_test_key_123456';
       process.env.MOBILE_OTP_DEMO_MODE = 'true';
       delete process.env.MSG91_AUTH_KEY;
       delete process.env.MSG91_TEMPLATE_ID;
@@ -782,7 +789,202 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
       else process.env.MSG91_AUTH_KEY = prevMsg91Key;
       if (prevMsg91Template === undefined) delete process.env.MSG91_TEMPLATE_ID;
       else process.env.MSG91_TEMPLATE_ID = prevMsg91Template;
+      if (prevEmailProvider === undefined) delete process.env.EMAIL_PROVIDER;
+      else process.env.EMAIL_PROVIDER = prevEmailProvider;
+      if (prevResendApiKeyTop === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = prevResendApiKeyTop;
 
+      setOtpTestTransportForTests({
+        sendEmail: async (mail) => {
+          deliveredEmails.push({ to: mail.to, otp: mail.otp });
+        },
+        sendSms: async (sms) => {
+          deliveredSms.push({ to: sms.to, otp: sms.otp });
+        },
+      });
+    }
+  });
+
+  it('supports EMAIL_PROVIDER=smtp with Gmail address in EMAIL_FROM without Resend domain errors, never falls back to Resend, and runs all OTP flows via Gmail SMTP', async () => {
+    const keysToRestore = [
+      'NODE_ENV',
+      'ENFORCE_HTTPS',
+      'EMAIL_PROVIDER',
+      'SMTP_HOST',
+      'SMTP_PORT',
+      'SMTP_USER',
+      'SMTP_PASS',
+      'EMAIL_FROM',
+      'RESEND_API_KEY',
+    ] as const;
+    const prevEnv: Record<string, string | undefined> = {};
+    for (const k of keysToRestore) prevEnv[k] = process.env[k];
+
+    setMsg91WidgetTransportForTests(null);
+
+    const smtpDispatches: Array<{
+      host: string;
+      port: number;
+      requireTLS: boolean;
+      user: string;
+      from: string;
+      to: string;
+      otp: string;
+      purpose: string;
+    }> = [];
+
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const senderGmail = `tradepilot.mailer@gmail.com`;
+    const recipientGmail = `gmail.user.${suffix}@gmail.com`;
+    createdIdentifiers.push(recipientGmail);
+    const pw1 = 'SmtpGmail#2026!';
+    const pw2 = 'SmtpReset#2027!';
+
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.ENFORCE_HTTPS = 'true';
+      process.env.EMAIL_PROVIDER = 'smtp';
+      process.env.SMTP_HOST = 'smtp.gmail.com';
+      process.env.SMTP_PORT = '587';
+      process.env.SMTP_USER = senderGmail;
+      process.env.SMTP_PASS = 'abcd efgh ijkl mnop';
+      process.env.EMAIL_FROM = `"TradePilot Security <${senderGmail}>"`;
+      delete process.env.RESEND_API_KEY;
+      resetEmailStartupStatusForTests();
+
+      // 1. Validate Gmail sender & startup security check pass cleanly with @gmail.com under EMAIL_PROVIDER=smtp
+      const senderCheck = validateSmtpSender(process.env.EMAIL_FROM, process.env.SMTP_USER);
+      assert.equal(senderCheck.valid, true);
+      if (senderCheck.valid) {
+        assert.equal(senderCheck.domain, 'gmail.com');
+      }
+
+      const envCheck = validateSecurityEnvironment();
+      const emailErrors = envCheck.errors.filter(
+        (e) =>
+          e.includes('EMAIL') ||
+          e.includes('SMTP') ||
+          e.includes('RESEND') ||
+          e.includes('gmail') ||
+          e.includes('Resend')
+      );
+      assert.deepEqual(emailErrors, []);
+
+      // Missing SMTP_PASS in production reports SMTP error (never demands Resend)
+      delete process.env.SMTP_PASS;
+      const missingPassCheck = validateSecurityEnvironment();
+      assert.equal(missingPassCheck.valid, false);
+      assert.ok(missingPassCheck.errors.some((e) => e.includes('SMTP_PASS')));
+      assert.equal(missingPassCheck.errors.some((e) => e.includes('RESEND_API_KEY')), false);
+
+      // Never silently falls back to Resend even when RESEND_API_KEY is present in env
+      process.env.RESEND_API_KEY = 're_live_should_not_fallback_12345';
+      setOtpTestTransportForTests(null);
+      const noFallbackReg = await req('POST', '/api/auth/email/register', {
+        body: { name: 'No Fallback', email: recipientGmail, password: pw1, confirmPassword: pw1 },
+      });
+      assert.equal(noFallbackReg.status, 503);
+      assert.match(noFallbackReg.data.error, /Gmail SMTP email delivery is not configured/i);
+
+      // Restore complete Gmail SMTP config & capture Nodemailer-bound SMTP calls
+      delete process.env.RESEND_API_KEY;
+      process.env.SMTP_PASS = 'abcdefghijklmnop';
+      setOtpTestTransportForTests({
+        smtpSend: async (params) => {
+          smtpDispatches.push({
+            host: params.host,
+            port: params.port,
+            requireTLS: params.requireTLS,
+            user: params.user,
+            from: params.from,
+            to: params.to,
+            otp: params.otp,
+            purpose: params.purpose,
+          });
+        },
+      });
+
+      const startupCheck = await verifyEmailProviderOnStartup();
+      assert.equal(startupCheck.provider, 'smtp');
+      assert.equal(startupCheck.status, 'verified');
+      assert.equal(startupCheck.domainVerified, true);
+
+      const capRes = await req('GET', '/api/auth/capabilities');
+      assert.equal(capRes.status, 200);
+      assert.equal(capRes.data.emailProvider, 'smtp');
+      assert.equal(capRes.data.emailOtpPrimary, 'GMAIL_SMTP');
+      assert.equal(capRes.data.emailConfigured, true);
+
+      // 2. Registration OTP via Gmail SMTP
+      const regRes = await req('POST', '/api/auth/email/register', {
+        body: { name: 'Gmail SMTP User', email: recipientGmail, password: pw1, confirmPassword: pw1 },
+      });
+      assert.equal(regRes.status, 201);
+      assert.equal(regRes.data.deliveryMode, 'GMAIL_SMTP');
+      assert.equal(smtpDispatches.length, 1);
+      assert.equal(smtpDispatches[0].host, 'smtp.gmail.com');
+      assert.equal(smtpDispatches[0].port, 587);
+      assert.equal(smtpDispatches[0].requireTLS, true);
+      assert.equal(smtpDispatches[0].user, senderGmail);
+      assert.equal(smtpDispatches[0].to, recipientGmail);
+      assert.ok(smtpDispatches[0].from.includes(senderGmail));
+      assert.equal(regRes.rawText.includes(smtpDispatches[0].otp), false);
+
+      const actRes = await req('POST', '/api/auth/email/activate', {
+        body: { email: recipientGmail, otp: smtpDispatches[0].otp },
+      });
+      assert.equal(actRes.status, 200);
+      assert.equal(actRes.data.user.emailVerified, true);
+      createdUserIds.push(actRes.data.user.id);
+
+      // 3. Login OTP via Gmail SMTP
+      const loginSend = await req('POST', '/api/auth/email/login/send-otp', {
+        body: { email: recipientGmail },
+      });
+      assert.equal(loginSend.status, 200);
+      assert.equal(loginSend.data.deliveryMode, 'GMAIL_SMTP');
+      assert.equal(smtpDispatches.length, 2);
+      assert.equal(smtpDispatches[1].to, recipientGmail);
+      assert.equal(loginSend.rawText.includes(smtpDispatches[1].otp), false);
+
+      const loginVerify = await req('POST', '/api/auth/email/login/verify-otp', {
+        body: { email: recipientGmail, otp: smtpDispatches[1].otp },
+      });
+      assert.equal(loginVerify.status, 200);
+      const token1 = loginVerify.data.token as string;
+
+      // 4. Forgot Password OTP + Reset Password via Gmail SMTP
+      const forgotRes = await req('POST', '/api/auth/forgot-password/send-otp', {
+        body: { channel: 'email', identifier: recipientGmail },
+      });
+      assert.equal(forgotRes.status, 200);
+      assert.equal(forgotRes.data.deliveryMode, 'GMAIL_SMTP');
+      assert.equal(smtpDispatches.length, 3);
+      assert.equal(smtpDispatches[2].to, recipientGmail);
+
+      const resetRes = await req('POST', '/api/auth/forgot-password/reset', {
+        body: {
+          channel: 'email',
+          identifier: recipientGmail,
+          otp: smtpDispatches[2].otp,
+          newPassword: pw2,
+        },
+      });
+      assert.equal(resetRes.status, 200);
+
+      const oldSessionCheck = await req('GET', '/api/auth/me', { token: token1 });
+      assert.equal(oldSessionCheck.status, 401);
+
+      const pwLogin = await req('POST', '/api/auth/login', {
+        body: { email: recipientGmail, password: pw2 },
+      });
+      assert.equal(pwLogin.status, 200);
+    } finally {
+      for (const k of keysToRestore) {
+        if (prevEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = prevEnv[k];
+      }
+      resetEmailStartupStatusForTests();
       setOtpTestTransportForTests({
         sendEmail: async (mail) => {
           deliveredEmails.push({ to: mail.to, otp: mail.otp });

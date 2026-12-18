@@ -1,6 +1,6 @@
 import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat } from '../config.js';
 import { db } from '../db.js';
-import { validateResendSender } from './authService.js';
+import { validateResendSender, validateSmtpSender } from './authService.js';
 const SENSITIVE_KEY_PATTERN = /password|otp|token|secret|signature|authorization|cookie|api_?key|card|cvv|expiry/i;
 export function redactSensitiveFields(value, depth = 0) {
     if (depth > 4 || value === null || value === undefined)
@@ -43,10 +43,20 @@ export function logStructured(level, event, meta = {}) {
 export function validateSecurityEnvironment() {
     const errors = [];
     const warnings = [];
-    const { resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
-    const senderValidation = validateResendSender(emailFrom);
+    const { rawEmailProvider, emailProvider, smtpHost, smtpPort, smtpUser, smtpPass, resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
+    const allowedProviderInputs = new Set(['', 'auto', 'smtp', 'gmail', 'nodemailer', 'resend']);
+    const isProd = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+    if (rawEmailProvider && !allowedProviderInputs.has(rawEmailProvider)) {
+        const providerErr = `Unsupported EMAIL_PROVIDER="${rawEmailProvider}". Use "smtp" (Gmail SMTP) or "resend".`;
+        if (isProd)
+            errors.push(providerErr);
+        else
+            warnings.push(providerErr);
+    }
+    const smtpSenderValidation = validateSmtpSender(emailFrom, smtpUser);
+    const resendSenderValidation = emailProvider === 'resend' ? validateResendSender(emailFrom) : null;
     const resendKeyValid = isValidResendApiKeyFormat(resendApiKey);
-    if (process.env.NODE_ENV === 'production' || config.nodeEnv === 'production') {
+    if (isProd) {
         if (!config.security.enforceHttps) {
             errors.push('ENFORCE_HTTPS must be enabled in production.');
         }
@@ -62,11 +72,30 @@ export function validateSecurityEnvironment() {
         if (config.razorpay.allowDevSandbox) {
             errors.push('ALLOW_DEV_PAYMENT_SANDBOX cannot be enabled in production.');
         }
-        if (!resendKeyValid) {
-            errors.push('RESEND_API_KEY must be configured with a valid Resend key (starting with re_) in production.');
+        if (emailProvider === 'smtp') {
+            if (!smtpHost) {
+                errors.push('SMTP_HOST must be set (e.g. SMTP_HOST=smtp.gmail.com) when EMAIL_PROVIDER=smtp.');
+            }
+            if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
+                errors.push('SMTP_PORT must be a valid port (e.g. 587) when EMAIL_PROVIDER=smtp.');
+            }
+            if (!smtpUser) {
+                errors.push('SMTP_USER (your Gmail address) is required in production when EMAIL_PROVIDER=smtp.');
+            }
+            if (!smtpPass) {
+                errors.push('SMTP_PASS (your Google App Password) is required in production when EMAIL_PROVIDER=smtp.');
+            }
+            if (!smtpSenderValidation.valid) {
+                errors.push(smtpSenderValidation.error);
+            }
         }
-        if (!senderValidation.valid) {
-            errors.push(senderValidation.error);
+        else {
+            if (!resendKeyValid) {
+                errors.push('RESEND_API_KEY must be configured with a valid Resend key (starting with re_) when EMAIL_PROVIDER=resend.');
+            }
+            if (resendSenderValidation && !resendSenderValidation.valid) {
+                errors.push(resendSenderValidation.error);
+            }
         }
         if (!config.razorpay.keyId || !config.razorpay.keySecret) {
             warnings.push('Razorpay live merchant keys are not set.');
@@ -76,11 +105,21 @@ export function validateSecurityEnvironment() {
         if (!config.security.enforceHttps) {
             warnings.push('HTTPS enforcement disabled in local development mode (auto-enabled in production).');
         }
-        if (!resendKeyValid) {
-            warnings.push('RESEND_API_KEY is not set; email OTP delivery requires RESEND_API_KEY and verified EMAIL_FROM.');
+        if (emailProvider === 'smtp') {
+            if (!smtpUser || !smtpPass) {
+                warnings.push('Gmail SMTP credentials (SMTP_USER / SMTP_PASS) are not set; email OTP requires Gmail SMTP config.');
+            }
+            else if (!smtpSenderValidation.valid) {
+                warnings.push(smtpSenderValidation.error);
+            }
         }
-        else if (!senderValidation.valid) {
-            warnings.push(senderValidation.error);
+        else {
+            if (!resendKeyValid) {
+                warnings.push('RESEND_API_KEY is not set; email OTP requires RESEND_API_KEY when EMAIL_PROVIDER=resend.');
+            }
+            else if (resendSenderValidation && !resendSenderValidation.valid) {
+                warnings.push(resendSenderValidation.error);
+            }
         }
     }
     return {
