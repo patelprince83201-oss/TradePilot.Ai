@@ -191,6 +191,43 @@ const ownerPhones = Array.from(
   ].filter(Boolean))
 );
 
+export function stripWrappingQuotes(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function isValidResendApiKeyFormat(apiKey: string): boolean {
+  const cleaned = stripWrappingQuotes(apiKey);
+  if (!cleaned || cleaned.length < 10) return false;
+  const lower = cleaned.toLowerCase();
+  if (
+    lower.includes('replace-with') ||
+    lower.includes('example') ||
+    lower.includes('your_') ||
+    lower === 're_xxxxxxxxx' ||
+    /^re_x+$/i.test(cleaned)
+  ) {
+    return false;
+  }
+  return cleaned.startsWith('re_');
+}
+
+export function getLiveEmailDeliveryConfig(): { resendApiKey: string; emailFrom: string } {
+  const resendApiKey = stripWrappingQuotes(
+    process.env.RESEND_API_KEY ?? config.authDelivery.resendApiKey
+  );
+  const emailFrom = stripWrappingQuotes(
+    process.env.EMAIL_FROM ?? config.authDelivery.emailFrom
+  );
+  return { resendApiKey, emailFrom };
+}
+
 // ==========================================
 // 8. MAIN APPLICATION CONFIGURATION
 // ==========================================
@@ -287,10 +324,10 @@ export const config = {
   authDelivery: {
     // Primary HTTPS email provider (Resend API over port 443 — compatible with Render Free Web Services)
     resendApiKey:
-      process.env.RESEND_API_KEY?.trim() || '',
+      stripWrappingQuotes(process.env.RESEND_API_KEY),
 
     emailFrom:
-      process.env.EMAIL_FROM?.trim() || '',
+      stripWrappingQuotes(process.env.EMAIL_FROM),
 
     smsEnabledEnv:
       process.env.SMS_ENABLED?.trim().toLowerCase() ||

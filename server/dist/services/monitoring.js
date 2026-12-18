@@ -1,5 +1,6 @@
-import { config } from '../config.js';
+import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat } from '../config.js';
 import { db } from '../db.js';
+import { validateResendSender } from './authService.js';
 const SENSITIVE_KEY_PATTERN = /password|otp|token|secret|signature|authorization|cookie|api_?key|card|cvv|expiry/i;
 export function redactSensitiveFields(value, depth = 0) {
     if (depth > 4 || value === null || value === undefined)
@@ -42,7 +43,10 @@ export function logStructured(level, event, meta = {}) {
 export function validateSecurityEnvironment() {
     const errors = [];
     const warnings = [];
-    if (config.nodeEnv === 'production') {
+    const { resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
+    const senderValidation = validateResendSender(emailFrom);
+    const resendKeyValid = isValidResendApiKeyFormat(resendApiKey);
+    if (process.env.NODE_ENV === 'production' || config.nodeEnv === 'production') {
         if (!config.security.enforceHttps) {
             errors.push('ENFORCE_HTTPS must be enabled in production.');
         }
@@ -58,8 +62,11 @@ export function validateSecurityEnvironment() {
         if (config.razorpay.allowDevSandbox) {
             errors.push('ALLOW_DEV_PAYMENT_SANDBOX cannot be enabled in production.');
         }
-        if (!config.authDelivery.resendApiKey || !config.authDelivery.emailFrom) {
-            warnings.push('Resend email credentials (RESEND_API_KEY and verified EMAIL_FROM) are not configured.');
+        if (!resendKeyValid) {
+            errors.push('RESEND_API_KEY must be configured with a valid Resend key (starting with re_) in production.');
+        }
+        if (!senderValidation.valid) {
+            errors.push(senderValidation.error);
         }
         if (!config.razorpay.keyId || !config.razorpay.keySecret) {
             warnings.push('Razorpay live merchant keys are not set.');
@@ -68,6 +75,12 @@ export function validateSecurityEnvironment() {
     else {
         if (!config.security.enforceHttps) {
             warnings.push('HTTPS enforcement disabled in local development mode (auto-enabled in production).');
+        }
+        if (!resendKeyValid) {
+            warnings.push('RESEND_API_KEY is not set; email OTP delivery requires RESEND_API_KEY and verified EMAIL_FROM.');
+        }
+        else if (!senderValidation.valid) {
+            warnings.push(senderValidation.error);
         }
     }
     return {

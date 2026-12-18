@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { config } from '../config.js';
+import { config, getLiveEmailDeliveryConfig } from '../config.js';
 import { db } from '../db.js';
 import {
   hashPassword,
@@ -292,7 +292,7 @@ authRouter.get('/capabilities', (_req, res) => {
 // ==========================================
 function shouldUseMsg91Widget(): boolean {
   if (hasMsg91WidgetTransportForTests()) return true;
-  if (config.authDelivery.resendApiKey) return false;
+  if (getLiveEmailDeliveryConfig().resendApiKey) return false;
   return isMsg91EmailWidgetConfigured();
 }
 

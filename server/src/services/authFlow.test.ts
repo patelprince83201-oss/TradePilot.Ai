@@ -8,7 +8,14 @@ import { db, initDatabase } from '../db.js';
 import { checkAnalysisAccess } from '../middleware/rbac.js';
 import { authRouter } from '../routes/auth.js';
 import { attachUser } from '../security.js';
-import { OTP_EXPIRY_SECONDS, setOtpTestTransportForTests, validateResendSender } from './authService.js';
+import {
+  OTP_EXPIRY_SECONDS,
+  resetResendStartupStatusForTests,
+  setOtpTestTransportForTests,
+  validateResendSender,
+  verifyResendConfigurationOnStartup,
+} from './authService.js';
+import { validateSecurityEnvironment } from './monitoring.js';
 import { setMsg91WidgetTransportForTests } from './msg91Widget.js';
 
 describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () => {
@@ -622,8 +629,29 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
       assert.equal(regRes.data.demoOtp, undefined);
       assert.equal(db.prepare('SELECT id FROM users WHERE email = ?').get(userGmail), undefined);
 
+      // Resend cooldown enforced, then resend delivers fresh 6-digit OTP via Resend HTTPS
+      const fastResend = await req('POST', '/api/auth/email/resend-otp', {
+        body: { email: userGmail },
+      });
+      assert.equal(fastResend.status, 429);
+
+      db.prepare('UPDATE otp_challenges SET last_sent_at = ? WHERE channel = ? AND identifier = ?').run(
+        new Date(Date.now() - 60000).toISOString(),
+        'email',
+        userGmail
+      );
+      const resendRes = await req('POST', '/api/auth/email/resend-otp', {
+        body: { email: userGmail },
+      });
+      assert.equal(resendRes.status, 200);
+      assert.equal(resendRes.data.deliveryMode, 'RESEND_HTTPS');
+      assert.equal(resendCalls.length, 2);
+      assert.deepEqual(resendCalls[1].to, [userGmail]);
+      const finalRegOtp = resendCalls[1].otp;
+      assert.equal(resendRes.rawText.includes(finalRegOtp), false);
+
       const actRes = await req('POST', '/api/auth/email/activate', {
-        body: { email: userGmail, otp: regOtp },
+        body: { email: userGmail, otp: finalRegOtp },
       });
       assert.equal(actRes.status, 200);
       assert.equal(actRes.data.user.emailVerified, true);
@@ -658,6 +686,69 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
         body: { email: userGmail, otp: loginOtp },
       });
       assert.equal(replayLoginOtp.status, 400);
+
+      // 5b. Test Resend OTP flow (45s cooldown enforced, then resends fresh 6-digit OTP to exact user email)
+      const prevResendKey = process.env.RESEND_API_KEY;
+      const prevEmailFrom = process.env.EMAIL_FROM;
+      process.env.RESEND_API_KEY = 're_live_valid_test_key_123456';
+      process.env.EMAIL_FROM = '"TradePilot Security <noreply@tradepilot.ai>"';
+
+      const unverifiedCheck = validateSecurityEnvironment();
+      assert.equal(unverifiedCheck.errors.some((e) => e.includes('RESEND_API_KEY')), false);
+      assert.equal(unverifiedCheck.errors.some((e) => e.includes('EMAIL_FROM')), false);
+
+      // Verify startup Resend domain checker detects verified vs unverified domains cleanly
+      setOtpTestTransportForTests({
+        resendDomainsList: async () => ({
+          data: { data: [{ name: 'tradepilot.ai', status: 'verified' }] },
+          error: null,
+        }),
+      });
+      const verifiedDomainCheck = await verifyResendConfigurationOnStartup();
+      assert.equal(verifiedDomainCheck.status, 'verified');
+      assert.equal(verifiedDomainCheck.domainVerified, true);
+
+      setOtpTestTransportForTests({
+        resendDomainsList: async () => ({
+          data: { data: [{ name: 'tradepilot.ai', status: 'pending' }] },
+          error: null,
+        }),
+      });
+      const pendingDomainCheck = await verifyResendConfigurationOnStartup();
+      assert.equal(pendingDomainCheck.status, 'domain_unverified');
+      assert.equal(pendingDomainCheck.domainVerified, false);
+
+      process.env.EMAIL_FROM = 'TradePilot <onboarding@resend.dev>';
+      assert.equal(validateResendSender(process.env.EMAIL_FROM).valid, false);
+      const sandboxCheck = await verifyResendConfigurationOnStartup();
+      assert.equal(sandboxCheck.status, 'sandbox_only');
+
+      delete process.env.RESEND_API_KEY;
+      delete process.env.EMAIL_FROM;
+      resetResendStartupStatusForTests();
+      const missingEnvCheck = validateSecurityEnvironment();
+      assert.equal(missingEnvCheck.valid, false);
+      assert.ok(missingEnvCheck.errors.some((e) => e.includes('RESEND_API_KEY')));
+      assert.ok(missingEnvCheck.errors.some((e) => e.includes('EMAIL_FROM')));
+
+      if (prevResendKey === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = prevResendKey;
+      if (prevEmailFrom === undefined) delete process.env.EMAIL_FROM;
+      else process.env.EMAIL_FROM = prevEmailFrom;
+      resetResendStartupStatusForTests();
+
+      // Restore resendSend transport for step 6
+      setOtpTestTransportForTests({
+        resendSend: async (params) => {
+          resendCalls.push({
+            from: params.from,
+            to: params.to,
+            otp: params.otp,
+            purpose: params.purpose,
+          });
+          return { data: { id: `re_msg_${crypto.randomUUID().slice(0, 8)}` }, error: null };
+        },
+      });
 
       // 6. Forgot Password + Reset Password via Resend Email OTP (revokes prior sessions & updates bcrypt hash)
       resendCalls.length = 0;

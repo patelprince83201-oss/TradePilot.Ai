@@ -23,10 +23,14 @@ import { indicatorConfigsRouter } from './routes/indicatorConfigs.js';
 import { journalRouter } from './routes/journal.js';
 import { newsRouter } from './routes/news.js';
 import { adminRouter } from './routes/admin.js';
+import { verifyResendConfigurationOnStartup } from './services/authService.js';
 import { httpsEnforcementMiddleware, logStructured, telemetryMiddleware, validateSecurityEnvironment, } from './services/monitoring.js';
 import { attachWebSocketServer } from './wsServer.js';
 initDatabase();
 const envValidation = validateSecurityEnvironment();
+for (const warning of envValidation.warnings) {
+    console.warn(`[TradePilot Config Warning] ${warning}`);
+}
 if (!envValidation.valid) {
     throw new Error(`Security environment check failed: ${envValidation.errors.join(' ')}`);
 }
@@ -100,6 +104,14 @@ const server = http.createServer(app);
 const cleanupWs = attachWebSocketServer(server);
 server.listen(config.port, () => {
     console.log(`TradePilot API + WS listening on http://localhost:${config.port}`);
+    void verifyResendConfigurationOnStartup().then((status) => {
+        if (status.status === 'verified') {
+            console.log(`[TradePilot Email] ${status.detail}`);
+        }
+        else if (status.status !== 'unconfigured') {
+            console.warn(`[TradePilot Email Warning] (${status.status}) ${status.detail}`);
+        }
+    });
 });
 process.on('SIGINT', () => {
     cleanupWs();
