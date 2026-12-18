@@ -75,6 +75,7 @@ export const api = {
       ok: boolean;
       emailOtpPrimary: 'RESEND_HTTPS';
       emailConfigured: boolean;
+      emailDomainVerified: boolean | null;
       smsOtpEnabled: boolean;
       smsProviderActive: 'msg91' | 'twilio' | 'none';
       demoLoginEnabled: boolean;

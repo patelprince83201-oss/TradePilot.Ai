@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Resend } from 'resend';
-import { config } from '../config.js';
+import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat, stripWrappingQuotes, } from '../config.js';
 import { db } from '../db.js';
 import { hashOtp, sha256Hex, signSessionToken, signVerificationToken, verifyOtpHash, } from '../security.js';
 export const OTP_EXPIRY_SECONDS = 5 * 60; // 5 minutes
@@ -69,8 +69,8 @@ const UNVERIFIABLE_FREE_SENDER_DOMAINS = new Set([
     'hotmail.com',
     'live.com',
 ]);
-export function validateResendSender(emailFrom) {
-    const cleaned = emailFrom.trim();
+export function validateResendSender(emailFrom, options) {
+    const cleaned = stripWrappingQuotes(emailFrom);
     if (!cleaned) {
         return {
             valid: false,
@@ -98,6 +98,14 @@ export function validateResendSender(emailFrom) {
             error: `EMAIL_FROM cannot use @${domain} because free consumer email domains cannot be domain-verified in Resend. Use an address on your verified Resend domain.`,
         };
     }
+    const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+    const sandboxExplicitlyAllowed = options?.allowSandboxOnboarding === true || process.env.ALLOW_RESEND_SANDBOX_SENDER === 'true';
+    if (isProdRuntime && domain === 'resend.dev' && !sandboxExplicitlyAllowed) {
+        return {
+            valid: false,
+            error: 'EMAIL_FROM uses onboarding@resend.dev, which Resend restricts to sending only to your own Resend account email. Verify your sending domain in Resend and set EMAIL_FROM on that domain so registered users receive OTPs.',
+        };
+    }
     return { valid: true, sender: cleaned, address, domain };
 }
 function formatResendProviderError(errObj) {
@@ -118,7 +126,7 @@ function formatResendProviderError(errObj) {
     return `Unable to deliver verification email via HTTPS API: ${rawMsg}`;
 }
 async function deliverEmailOtp(email, otp, purpose) {
-    const { resendApiKey, emailFrom } = config.authDelivery;
+    const { resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
     const purposeLabel = purpose.replace(/_/g, ' ');
     const subject = `TradePilot Verification Code (${purposeLabel})`;
     const text = `Your TradePilot verification code is ${otp}. This code expires in 5 minutes. Never share this code with anyone.`;
@@ -160,8 +168,8 @@ async function deliverEmailOtp(email, otp, purpose) {
         });
         return { deliveryMode: 'TEST_TRANSPORT' };
     }
-    if (!resendApiKey) {
-        throw new Error('Email OTP service (Resend) is not configured on the server. Set RESEND_API_KEY and EMAIL_FROM in your environment variables.');
+    if (!resendApiKey || !isValidResendApiKeyFormat(resendApiKey)) {
+        throw new Error('Email OTP service (Resend) is not configured on the server. Set a valid RESEND_API_KEY (starting with re_) and verified EMAIL_FROM in your Render environment variables.');
     }
     const senderCheck = validateResendSender(emailFrom);
     if (!senderCheck.valid) {
@@ -187,6 +195,91 @@ async function deliverEmailOtp(email, otp, purpose) {
         }
         const reason = err instanceof Error ? err.message : 'HTTPS request failed';
         throw new Error(`Unable to deliver verification email via Resend HTTPS API: ${reason}`);
+    }
+}
+let cachedResendStartupStatus = null;
+export function resetResendStartupStatusForTests() {
+    cachedResendStartupStatus = null;
+}
+export async function verifyResendConfigurationOnStartup() {
+    const { resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
+    if (!resendApiKey || !isValidResendApiKeyFormat(resendApiKey)) {
+        cachedResendStartupStatus = {
+            status: 'unconfigured',
+            domain: null,
+            domainVerified: false,
+            detail: 'RESEND_API_KEY is missing or invalid.',
+        };
+        return cachedResendStartupStatus;
+    }
+    const senderCheck = validateResendSender(emailFrom, { allowSandboxOnboarding: true });
+    if (!senderCheck.valid) {
+        cachedResendStartupStatus = {
+            status: 'invalid_config',
+            domain: null,
+            domainVerified: false,
+            detail: senderCheck.error,
+        };
+        return cachedResendStartupStatus;
+    }
+    if (senderCheck.domain === 'resend.dev') {
+        cachedResendStartupStatus = {
+            status: 'sandbox_only',
+            domain: 'resend.dev',
+            domainVerified: false,
+            detail: 'EMAIL_FROM uses onboarding@resend.dev, which Resend restricts to sending only to your Resend account email (cannot deliver to other users).',
+        };
+        return cachedResendStartupStatus;
+    }
+    try {
+        const resp = otpTestTransport?.resendDomainsList
+            ? await otpTestTransport.resendDomainsList(resendApiKey)
+            : await new Resend(resendApiKey).domains.list();
+        if (resp.error) {
+            const code = resp.error.statusCode;
+            cachedResendStartupStatus = {
+                status: code === 401 || code === 403 ? 'invalid_key' : 'network_error',
+                domain: senderCheck.domain,
+                domainVerified: false,
+                detail: formatResendProviderError(resp.error),
+            };
+            return cachedResendStartupStatus;
+        }
+        const domains = Array.isArray(resp.data?.data) ? resp.data.data : [];
+        const matched = domains.find((d) => typeof d.name === 'string' && d.name.trim().toLowerCase() === senderCheck.domain);
+        if (!matched) {
+            cachedResendStartupStatus = {
+                status: 'domain_unverified',
+                domain: senderCheck.domain,
+                domainVerified: false,
+                detail: `Sender domain "${senderCheck.domain}" is not added in your Resend account. Add and verify it in Resend -> Domains so OTPs can reach registered user Gmail inboxes.`,
+            };
+            return cachedResendStartupStatus;
+        }
+        const verified = String(matched.status || '').toLowerCase() === 'verified';
+        cachedResendStartupStatus = verified
+            ? {
+                status: 'verified',
+                domain: senderCheck.domain,
+                domainVerified: true,
+                detail: `Verified Resend domain "${senderCheck.domain}" ready over HTTPS (port 443).`,
+            }
+            : {
+                status: 'domain_unverified',
+                domain: senderCheck.domain,
+                domainVerified: false,
+                detail: `Sender domain "${senderCheck.domain}" has Resend status "${matched.status || 'pending'}". Complete DNS verification in Resend before sending OTPs to arbitrary users.`,
+            };
+        return cachedResendStartupStatus;
+    }
+    catch (err) {
+        cachedResendStartupStatus = {
+            status: 'network_error',
+            domain: senderCheck.domain,
+            domainVerified: false,
+            detail: `Could not query Resend domains at startup: ${err instanceof Error ? err.message : 'network error'}`,
+        };
+        return cachedResendStartupStatus;
     }
 }
 async function sendViaTwilio(mobile, otp) {
@@ -302,11 +395,12 @@ export async function verifyFirebasePhoneToken(idToken) {
     return { phoneNumber: user.phoneNumber, uid: user.localId };
 }
 export function getAuthCapabilities() {
-    const { resendApiKey, emailFrom, smsEnabledEnv, smsProvider, msg91AuthKey, msg91TemplateId, twilioAccountSid, twilioAuthToken, twilioFromNumber, } = config.authDelivery;
+    const { smsEnabledEnv, smsProvider, msg91AuthKey, msg91TemplateId, twilioAccountSid, twilioAuthToken, twilioFromNumber, } = config.authDelivery;
+    const { resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
     const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
     const emailConfigured = Boolean(otpTestTransport?.resendSend ||
         otpTestTransport?.sendEmail ||
-        (resendApiKey && validateResendSender(emailFrom).valid));
+        (isValidResendApiKeyFormat(resendApiKey) && validateResendSender(emailFrom).valid));
     const explicitlyDisabled = smsEnabledEnv === 'false' || smsProvider === 'none' || smsProvider === 'disabled';
     let smsProviderActive = 'none';
     if (!explicitlyDisabled) {
@@ -336,6 +430,7 @@ export function getAuthCapabilities() {
     return {
         emailOtpPrimary: 'RESEND_HTTPS',
         emailConfigured,
+        emailDomainVerified: cachedResendStartupStatus ? cachedResendStartupStatus.domainVerified : null,
         smsOtpEnabled: smsProviderActive !== 'none',
         smsProviderActive,
         demoLoginEnabled: !isProdRuntime && process.env.ALLOW_DEV_DEMO_LOGIN !== 'false',
