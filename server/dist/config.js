@@ -151,9 +151,47 @@ export function isValidResendApiKeyFormat(apiKey) {
     return cleaned.startsWith('re_');
 }
 export function getLiveEmailDeliveryConfig() {
+    const rawEmailProvider = stripWrappingQuotes(process.env.EMAIL_PROVIDER ?? config.authDelivery.emailProvider).toLowerCase();
+    const smtpUser = stripWrappingQuotes(process.env.SMTP_USER ?? config.authDelivery.smtpUser);
+    const smtpPass = stripWrappingQuotes(process.env.SMTP_PASS ?? process.env.SMTP_PASSWORD ?? config.authDelivery.smtpPass);
     const resendApiKey = stripWrappingQuotes(process.env.RESEND_API_KEY ?? config.authDelivery.resendApiKey);
-    const emailFrom = stripWrappingQuotes(process.env.EMAIL_FROM ?? config.authDelivery.emailFrom);
-    return { resendApiKey, emailFrom };
+    let emailProvider = 'smtp';
+    if (rawEmailProvider === 'resend') {
+        emailProvider = 'resend';
+    }
+    else if (rawEmailProvider === 'smtp' ||
+        rawEmailProvider === 'gmail' ||
+        rawEmailProvider === 'nodemailer') {
+        emailProvider = 'smtp';
+    }
+    else if (smtpUser && smtpPass) {
+        emailProvider = 'smtp';
+    }
+    else if (resendApiKey) {
+        emailProvider = 'resend';
+    }
+    const rawSmtpHost = stripWrappingQuotes(process.env.SMTP_HOST ?? config.authDelivery.smtpHost);
+    const smtpHost = rawSmtpHost ||
+        (smtpUser.toLowerCase().endsWith('@gmail.com') ||
+            smtpUser.toLowerCase().endsWith('@googlemail.com') ||
+            emailProvider === 'smtp'
+            ? 'smtp.gmail.com'
+            : '');
+    const rawPort = stripWrappingQuotes(process.env.SMTP_PORT);
+    const smtpPort = Number(rawPort || config.authDelivery.smtpPort || 587);
+    const explicitFrom = stripWrappingQuotes(process.env.EMAIL_FROM ?? process.env.SMTP_FROM ?? config.authDelivery.emailFrom);
+    const emailFrom = explicitFrom ||
+        (emailProvider === 'smtp' && smtpUser ? `TradePilot Security <${smtpUser}>` : '');
+    return {
+        rawEmailProvider,
+        emailProvider,
+        smtpHost,
+        smtpPort,
+        smtpUser,
+        smtpPass,
+        resendApiKey,
+        emailFrom,
+    };
 }
 // ==========================================
 // 8. MAIN APPLICATION CONFIGURATION
@@ -199,9 +237,18 @@ export const config = {
     // 11. EMAIL AND SMS OTP CONFIGURATION
     // ========================================
     authDelivery: {
-        // Primary HTTPS email provider (Resend API over port 443 — compatible with Render Free Web Services)
+        // Email provider selector: 'smtp' (Gmail SMTP / Nodemailer) | 'resend' (HTTPS API) | 'auto'
+        emailProvider: stripWrappingQuotes(process.env.EMAIL_PROVIDER).toLowerCase() || 'auto',
+        smtpHost: stripWrappingQuotes(process.env.SMTP_HOST) ||
+            (stripWrappingQuotes(process.env.SMTP_USER).toLowerCase().endsWith('@gmail.com') ||
+                stripWrappingQuotes(process.env.SMTP_USER).toLowerCase().endsWith('@googlemail.com'))
+            ? (stripWrappingQuotes(process.env.SMTP_HOST) || 'smtp.gmail.com')
+            : '',
+        smtpPort: Number(stripWrappingQuotes(process.env.SMTP_PORT) || 587),
+        smtpUser: stripWrappingQuotes(process.env.SMTP_USER),
+        smtpPass: stripWrappingQuotes(process.env.SMTP_PASS || process.env.SMTP_PASSWORD),
         resendApiKey: stripWrappingQuotes(process.env.RESEND_API_KEY),
-        emailFrom: stripWrappingQuotes(process.env.EMAIL_FROM),
+        emailFrom: stripWrappingQuotes(process.env.EMAIL_FROM || process.env.SMTP_FROM),
         smsEnabledEnv: process.env.SMS_ENABLED?.trim().toLowerCase() ||
             process.env.SMS_OTP_ENABLED?.trim().toLowerCase() ||
             '',

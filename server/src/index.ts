@@ -23,7 +23,7 @@ import { indicatorConfigsRouter } from './routes/indicatorConfigs.js';
 import { journalRouter } from './routes/journal.js';
 import { newsRouter } from './routes/news.js';
 import { adminRouter } from './routes/admin.js';
-import { verifyResendConfigurationOnStartup } from './services/authService.js';
+import { verifyEmailProviderOnStartup } from './services/authService.js';
 import {
   httpsEnforcementMiddleware,
   logStructured,
@@ -134,11 +134,11 @@ const cleanupWs = attachWebSocketServer(server);
 
 server.listen(config.port, () => {
   console.log(`TradePilot API + WS listening on http://localhost:${config.port}`);
-  void verifyResendConfigurationOnStartup().then((status) => {
+  void verifyEmailProviderOnStartup().then((status) => {
     if (status.status === 'verified') {
       console.log(`[TradePilot Email] ${status.detail}`);
     } else if (status.status !== 'unconfigured') {
-      console.warn(`[TradePilot Email Warning] (${status.status}) ${status.detail}`);
+      console.warn(`[TradePilot Email Warning] (${status.provider}:${status.status}) ${status.detail}`);
     }
   });
 });

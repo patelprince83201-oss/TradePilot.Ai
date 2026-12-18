@@ -199,12 +199,13 @@ authRouter.get('/capabilities', (_req, res) => {
     res.json({ ok: true, ...getAuthCapabilities() });
 });
 // ==========================================
-// OPTION A: EMAIL & PASSWORD REGISTRATION + RESEND HTTPS EMAIL OTP (PRIMARY)
+// OPTION A: EMAIL & PASSWORD REGISTRATION + GMAIL SMTP / RESEND EMAIL OTP (PRIMARY)
 // ==========================================
 function shouldUseMsg91Widget() {
     if (hasMsg91WidgetTransportForTests())
         return true;
-    if (getLiveEmailDeliveryConfig().resendApiKey)
+    const emailCfg = getLiveEmailDeliveryConfig();
+    if (emailCfg.emailProvider === 'smtp' || emailCfg.resendApiKey)
         return false;
     return isMsg91EmailWidgetConfigured();
 }
@@ -215,6 +216,7 @@ function getOtpDeliveryErrorStatus(msg) {
     if (msg.includes('not configured') ||
         msg.includes('disabled on this server') ||
         msg.includes('EMAIL_FROM') ||
+        msg.includes('SMTP_') ||
         msg.includes('not verified') ||
         msg.includes('sandbox sender')) {
         return 503;
@@ -305,7 +307,7 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
             identifierMasked: maskIdentifier('email', email),
             ...meta,
             success: false,
-            detail: `Email OTP send failed via ${useMsg91 ? 'MSG91_WIDGET' : 'RESEND_HTTPS'}`,
+            detail: `Email OTP send failed via ${useMsg91 ? 'MSG91_WIDGET' : getLiveEmailDeliveryConfig().emailProvider.toUpperCase()}`,
         });
         res.status(status).json({ error: msg });
         return;
@@ -332,7 +334,7 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
        risk_reasons_json = excluded.risk_reasons_json,
        hold_free_credits = excluded.hold_free_credits,
        expires_at = excluded.expires_at,
-       updated_at = excluded.updated_at`).run(email, canonicalEmail, parsed.data.name, passwordHash, useMsg91 ? 'msg91_widget' : 'resend', reqId, (existingPending?.resend_count ?? 0) + 1, nowIso, expiresAt, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), risk.holdFreeCredits ? 1 : 0, pendingExpiresAt, nowIso);
+       updated_at = excluded.updated_at`).run(email, canonicalEmail, parsed.data.name, passwordHash, useMsg91 ? 'msg91_widget' : getLiveEmailDeliveryConfig().emailProvider, reqId, (existingPending?.resend_count ?? 0) + 1, nowIso, expiresAt, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), risk.holdFreeCredits ? 1 : 0, pendingExpiresAt, nowIso);
     res.status(201).json({
         ok: true,
         requiresVerification: true,

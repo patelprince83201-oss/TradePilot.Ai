@@ -73,7 +73,8 @@ export const api = {
   getAuthCapabilities: () =>
     request<{
       ok: boolean;
-      emailOtpPrimary: 'RESEND_HTTPS';
+      emailProvider?: 'smtp' | 'resend';
+      emailOtpPrimary: 'GMAIL_SMTP' | 'RESEND_HTTPS';
       emailConfigured: boolean;
       emailDomainVerified: boolean | null;
       smsOtpEnabled: boolean;
