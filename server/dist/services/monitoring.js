@@ -52,8 +52,14 @@ export function validateSecurityEnvironment() {
         if (config.authDelivery.allowDevOtpPreview) {
             errors.push('ALLOW_DEV_OTP_PREVIEW cannot be enabled in production.');
         }
+        if (config.authDelivery.mobileOtpDemoMode) {
+            errors.push('MOBILE_OTP_DEMO_MODE cannot be enabled in production.');
+        }
         if (config.razorpay.allowDevSandbox) {
             errors.push('ALLOW_DEV_PAYMENT_SANDBOX cannot be enabled in production.');
+        }
+        if (!config.authDelivery.smtpHost || !config.authDelivery.smtpUser || !config.authDelivery.smtpPass) {
+            warnings.push('Gmail SMTP credentials are not set; Email OTP requires SMTP_USER and SMTP_PASSWORD.');
         }
         if (!config.razorpay.keyId || !config.razorpay.keySecret) {
             warnings.push('Razorpay live merchant keys are not set.');

@@ -223,8 +223,52 @@ export async function verifyFirebasePhoneToken(idToken) {
     }
     return { phoneNumber: user.phoneNumber, uid: user.localId };
 }
+export function getAuthCapabilities() {
+    const { smtpHost, smtpUser, smtpPass, smsEnabledEnv, smsProvider, msg91AuthKey, msg91TemplateId, twilioAccountSid, twilioAuthToken, twilioFromNumber, } = config.authDelivery;
+    const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+    const emailSmtpConfigured = Boolean(otpTestTransport?.sendEmail || (smtpHost && smtpUser && smtpPass));
+    const explicitlyDisabled = smsEnabledEnv === 'false' || smsProvider === 'none' || smsProvider === 'disabled';
+    let smsProviderActive = 'none';
+    if (!explicitlyDisabled) {
+        const hasMsg91Sms = Boolean(otpTestTransport?.msg91SmsSend || (msg91AuthKey && msg91TemplateId));
+        const hasTwilioSms = Boolean(twilioAccountSid && twilioAuthToken && twilioFromNumber);
+        if (otpTestTransport?.msg91SmsSend) {
+            smsProviderActive = 'msg91';
+        }
+        else if (otpTestTransport?.sendSms) {
+            smsProviderActive = hasMsg91Sms ? 'msg91' : 'twilio';
+        }
+        else if (smsProvider === 'twilio') {
+            if (hasTwilioSms)
+                smsProviderActive = 'twilio';
+        }
+        else if (smsProvider === 'msg91') {
+            if (hasMsg91Sms)
+                smsProviderActive = 'msg91';
+        }
+        else {
+            if (hasMsg91Sms)
+                smsProviderActive = 'msg91';
+            else if (hasTwilioSms)
+                smsProviderActive = 'twilio';
+        }
+    }
+    return {
+        emailOtpPrimary: 'GMAIL_SMTP',
+        emailSmtpConfigured,
+        smsOtpEnabled: smsProviderActive !== 'none',
+        smsProviderActive,
+        demoLoginEnabled: !isProdRuntime && process.env.ALLOW_DEV_DEMO_LOGIN !== 'false',
+        demoOtpPreviewEnabled: false,
+        otpExpirySeconds: OTP_EXPIRY_SECONDS,
+        resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    };
+}
 async function deliverSmsOtp(mobile, otp, purpose) {
-    const { smsProvider, twilioAccountSid, twilioAuthToken, twilioFromNumber, mobileOtpDemoMode, } = config.authDelivery;
+    const { smsEnabledEnv, smsProvider, twilioAccountSid, twilioAuthToken, twilioFromNumber, } = config.authDelivery;
+    if (smsEnabledEnv === 'false' || smsProvider === 'none' || smsProvider === 'disabled') {
+        throw new Error('SMS OTP is disabled on this server. Please use Email OTP authentication.');
+    }
     if (otpTestTransport?.msg91SmsSend) {
         return { deliveryMode: await sendViaMsg91(mobile, otp), isDemo: false };
     }
@@ -232,27 +276,14 @@ async function deliverSmsOtp(mobile, otp, purpose) {
         await otpTestTransport.sendSms({ to: mobile, otp, purpose });
         return { deliveryMode: 'TEST_TRANSPORT', isDemo: false };
     }
-    const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
-    const envDemoToggle = process.env.MOBILE_OTP_DEMO_MODE?.trim().toLowerCase();
-    const demoAllowedInDev = !isProdRuntime &&
-        purpose !== 'RESET_PASSWORD' &&
-        (envDemoToggle !== undefined && envDemoToggle !== ''
-            ? envDemoToggle === 'true'
-            : mobileOtpDemoMode);
-    if (demoAllowedInDev && envDemoToggle === 'true') {
-        return { deliveryMode: 'WEBSITE_DEMO', isDemo: true };
-    }
     const { msg91AuthKey, msg91TemplateId } = getMsg91SmsCreds();
     if (smsProvider !== 'twilio' && msg91AuthKey && msg91TemplateId) {
         return { deliveryMode: await sendViaMsg91(mobile, otp), isDemo: false };
     }
-    if (twilioAccountSid && twilioAuthToken && twilioFromNumber) {
+    if (smsProvider !== 'msg91' && twilioAccountSid && twilioAuthToken && twilioFromNumber) {
         return { deliveryMode: await sendViaTwilio(mobile, otp), isDemo: false };
     }
-    if (demoAllowedInDev) {
-        return { deliveryMode: 'WEBSITE_DEMO', isDemo: true };
-    }
-    throw new Error('Live SMS OTP delivery is not configured on the server.');
+    throw new Error('SMS OTP is optional and not configured on this server. Please use Email OTP authentication.');
 }
 export async function issueOtpChallenge(params) {
     const normId = params.identifier.trim().toLowerCase();
@@ -294,8 +325,7 @@ export async function issueOtpChallenge(params) {
     const delivery = params.channel === 'email'
         ? { ...(await deliverEmailOtp(normId, otp, params.purpose)), isDemo: false }
         : await deliverSmsOtp(params.identifier.trim(), otp, params.purpose);
-    const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
-    const isDemo = !isProdRuntime && params.channel === 'mobile' && delivery.isDemo === true;
+    const isDemo = false;
     // Always store an HMAC-SHA256 hash of the backend-generated OTP; never store plaintext OTP
     const storedOtpHash = hashOtp(otp, normId, params.purpose);
     db.prepare(`INSERT INTO otp_challenges
@@ -308,17 +338,14 @@ export async function issueOtpChallenge(params) {
         ipAddress: params.ipAddress,
         userAgent: params.userAgent,
         success: true,
-        detail: isDemo
-            ? `Issued development DEMO mobile OTP for ${params.purpose}`
-            : `Issued ${params.channel.toUpperCase()} OTP for ${params.purpose} via ${delivery.deliveryMode}`,
+        detail: `Issued ${params.channel.toUpperCase()} OTP for ${params.purpose} via ${delivery.deliveryMode}`,
     });
     return {
         expiresAt,
         expiresInSeconds: expirySeconds,
         cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
         deliveryMode: delivery.deliveryMode,
-        isDemo,
-        ...(isDemo && !isProdRuntime && params.purpose !== 'RESET_PASSWORD' ? { demoOtp: otp } : {}),
+        isDemo: false,
     };
 }
 export async function retrySmsOtpChallenge(params) {

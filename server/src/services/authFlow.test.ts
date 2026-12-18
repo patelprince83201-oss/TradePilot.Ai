@@ -524,108 +524,132 @@ describe('MSG91 Real Email OTP Widget Verification, Security & Auth Flow', () =>
     }
   });
 
-  it('operates Website OTP Demo Mode in dev without MSG91 template, keeps mobileVerified=false, and locks demo off in production', async () => {
-    const num10 = `9${Math.floor(100000000 + Math.random() * 899999999)}`;
-    const normalized = `+91${num10}`;
-    createdIdentifiers.push(normalized);
-
+  it('supports Gmail SMTP Email OTP primary flow (register, Email OTP login, forgot/reset password), disables SMS cleanly when unconfigured, and blocks demo mode in production', async () => {
     const prevNodeEnv = process.env.NODE_ENV;
     const prevDemoEnv = process.env.MOBILE_OTP_DEMO_MODE;
-    // Remove SMS test transport so fallback routing runs genuinely
+    const prevMsg91Key = process.env.MSG91_AUTH_KEY;
+    const prevMsg91Template = process.env.MSG91_TEMPLATE_ID;
+
+    // Disable MSG91 widget & SMS test transport to prove Email OTP + optional SMS work without MSG91
+    setMsg91WidgetTransportForTests(null);
     setOtpTestTransportForTests({
       sendEmail: async (mail) => {
         deliveredEmails.push({ to: mail.to, otp: mail.otp });
       },
     });
 
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const gmail = `smtp.primary.${suffix}@gmail.com`;
+    createdIdentifiers.push(gmail);
+    const initialPw = 'GmailPrimary#2026!';
+    const resetPw = 'GmailReset#2027!';
+
     try {
-      // A. Development mode: never blocks even if MSG91_TEMPLATE_ID is blank
-      process.env.NODE_ENV = 'development';
-      process.env.MOBILE_OTP_DEMO_MODE = 'true';
-
-      const devSend = await req('POST', '/api/auth/mobile/send-otp', {
-        body: { countryCode: '+91', mobile: num10, purpose: 'LOGIN_MOBILE' },
-      });
-      assert.equal(devSend.status, 200);
-      assert.equal(devSend.data.deliveryMode, 'WEBSITE_DEMO');
-      assert.equal(devSend.data.demoMode, true);
-      assert.equal(devSend.data.message, 'Development OTP Mode – No SMS will be sent.');
-      assert.match(String(devSend.data.demoOtp), /^\d{6}$/);
-      assert.equal(/MSG91 SMS configuration incomplete/i.test(devSend.rawText), false);
-
-      // Challenge stores hashed OTP (not plaintext) flagged as is_demo = 1
-      const chal = db
-        .prepare(
-          'SELECT otp_hash, is_demo, delivery_mode FROM otp_challenges WHERE channel = ? AND identifier = ? ORDER BY created_at DESC LIMIT 1'
-        )
-        .get('mobile', normalized) as { otp_hash: string; is_demo: number; delivery_mode: string };
-      assert.equal(chal.is_demo, 1);
-      assert.equal(chal.delivery_mode, 'WEBSITE_DEMO');
-      assert.equal(chal.otp_hash.length, 64);
-      assert.notEqual(chal.otp_hash, devSend.data.demoOtp);
-
-      // Resend cooldown enforced (429), then wrong OTP rejected
-      const fastResend = await req('POST', '/api/auth/mobile/resend-otp', {
-        body: { countryCode: '+91', mobile: num10, purpose: 'LOGIN_MOBILE' },
-      });
-      assert.equal(fastResend.status, 429);
-
-      const wrongDemo = await req('POST', '/api/auth/mobile/verify-otp', {
-        body: { countryCode: '+91', mobile: num10, otp: '000000', purpose: 'LOGIN_MOBILE' },
-      });
-      assert.equal(wrongDemo.status, 400);
-
-      // Correct Demo OTP creates user WITHOUT granting verified-mobile status (mobileVerified === false)
-      const okDemo = await req('POST', '/api/auth/mobile/verify-otp', {
-        body: { countryCode: '+91', mobile: num10, otp: devSend.data.demoOtp, purpose: 'LOGIN_MOBILE' },
-      });
-      assert.equal(okDemo.status, 201);
-      assert.equal(okDemo.data.demoMode, true);
-      assert.equal(okDemo.data.user.role, 'user');
-      assert.equal(okDemo.data.user.mobileVerified, false);
-      createdUserIds.push(okDemo.data.user.id);
-
-      // Demo OTP cannot be reused
-      const replayDemo = await req('POST', '/api/auth/mobile/verify-otp', {
-        body: { countryCode: '+91', mobile: num10, otp: devSend.data.demoOtp, purpose: 'LOGIN_MOBILE' },
-      });
-      assert.equal(replayDemo.status, 400);
-
-      // Demo OTP cannot verify/link a real phone number via /link/mobile/verify
-      const linkNum10 = `9${Math.floor(100000000 + Math.random() * 899999999)}`;
-      createdIdentifiers.push(`+91${linkNum10}`);
-      const linkSend = await req('POST', '/api/auth/link/mobile/send-otp', {
-        token: okDemo.data.token,
-        body: { countryCode: '+91', mobile: linkNum10 },
-      });
-      assert.equal(linkSend.status, 200);
-      assert.equal(linkSend.data.demoMode, true);
-      const linkVerify = await req('POST', '/api/auth/link/mobile/verify', {
-        token: okDemo.data.token,
-        body: { countryCode: '+91', mobile: linkNum10, otp: linkSend.data.demoOtp },
-      });
-      assert.equal(linkVerify.status, 400);
-      assert.match(linkVerify.data.error, /cannot grant verified mobile/i);
-
-      // B. Production mode: Demo OTP MUST remain strictly disabled even if MOBILE_OTP_DEMO_MODE=true
       process.env.NODE_ENV = 'production';
       process.env.MOBILE_OTP_DEMO_MODE = 'true';
+      delete process.env.MSG91_AUTH_KEY;
+      delete process.env.MSG91_TEMPLATE_ID;
+
+      // 1. Capabilities cleanly show SMS disabled (no backend crash) and demo disabled in production
+      const capRes = await req('GET', '/api/auth/capabilities');
+      assert.equal(capRes.status, 200);
+      assert.equal(capRes.data.emailOtpPrimary, 'GMAIL_SMTP');
+      assert.equal(capRes.data.smsOtpEnabled, false);
+      assert.equal(capRes.data.demoLoginEnabled, false);
+      assert.equal(capRes.data.demoOtpPreviewEnabled, false);
+
+      // 2. Demo login & unconfigured SMS endpoints reject cleanly in production without exposing OTPs
+      const demoRes = await req('POST', '/api/auth/demo');
+      assert.equal(demoRes.status, 403);
+      assert.equal(demoRes.data.code, 'DEMO_DISABLED_IN_PRODUCTION');
+
       const prodNum10 = `9${Math.floor(100000000 + Math.random() * 899999999)}`;
-      createdIdentifiers.push(`+91${prodNum10}`);
-      const prodSend = await req('POST', '/api/auth/mobile/send-otp', {
+      const smsSend = await req('POST', '/api/auth/mobile/send-otp', {
         body: { countryCode: '+91', mobile: prodNum10, purpose: 'LOGIN_MOBILE' },
       });
-      assert.equal(prodSend.status, 503);
-      assert.equal(prodSend.data.demoOtp, undefined);
-      assert.equal(prodSend.data.demoMode, undefined);
-      assert.equal(/MSG91 SMS configuration incomplete/i.test(prodSend.rawText), false);
+      assert.equal(smsSend.status, 503);
+      assert.equal(smsSend.data.code, 'SMS_DISABLED');
+      assert.equal(smsSend.data.demoOtp, undefined);
+
+      // 3. Primary Email Registration via SMTP OTP (never returns OTP in API response)
+      deliveredEmails.length = 0;
+      const regRes = await req('POST', '/api/auth/email/register', {
+        body: { name: 'Gmail Trader', email: gmail, password: initialPw, confirmPassword: initialPw },
+      });
+      assert.equal(regRes.status, 201);
+      assert.equal(deliveredEmails.length, 1);
+      const regOtp = deliveredEmails[0].otp;
+      assert.match(regOtp, /^\d{6}$/);
+      assert.equal(regRes.rawText.includes(regOtp), false);
+      assert.equal(regRes.data.demoOtp, undefined);
+      assert.equal(db.prepare('SELECT id FROM users WHERE email = ?').get(gmail), undefined);
+
+      const actRes = await req('POST', '/api/auth/email/activate', {
+        body: { email: gmail, otp: regOtp },
+      });
+      assert.equal(actRes.status, 200);
+      assert.equal(actRes.data.user.emailVerified, true);
+      createdUserIds.push(actRes.data.user.id);
+
+      // 4. Sign In via Email OTP (rejects wrong OTP, blocks replay, signs in cleanly)
+      deliveredEmails.length = 0;
+      const loginOtpSend = await req('POST', '/api/auth/email/login/send-otp', {
+        body: { email: gmail },
+      });
+      assert.equal(loginOtpSend.status, 200);
+      assert.equal(deliveredEmails.length, 1);
+      const loginOtp = deliveredEmails[0].otp;
+      assert.equal(loginOtpSend.rawText.includes(loginOtp), false);
+
+      const wrongLoginOtp = await req('POST', '/api/auth/email/login/verify-otp', {
+        body: { email: gmail, otp: '000000' },
+      });
+      assert.equal(wrongLoginOtp.status, 400);
+
+      const okLoginOtp = await req('POST', '/api/auth/email/login/verify-otp', {
+        body: { email: gmail, otp: loginOtp, rememberMe: true },
+      });
+      assert.equal(okLoginOtp.status, 200);
+      assert.ok(okLoginOtp.data.token);
+      assert.equal(okLoginOtp.data.user.id, actRes.data.user.id);
+      const firstSessionToken = okLoginOtp.data.token as string;
+
+      const replayLoginOtp = await req('POST', '/api/auth/email/login/verify-otp', {
+        body: { email: gmail, otp: loginOtp },
+      });
+      assert.equal(replayLoginOtp.status, 400);
+
+      // 5. Forgot Password + Reset Password via Email OTP (revokes prior sessions & updates bcrypt hash)
+      deliveredEmails.length = 0;
+      const forgotSend = await req('POST', '/api/auth/forgot-password/send-otp', {
+        body: { channel: 'email', identifier: gmail },
+      });
+      assert.equal(forgotSend.status, 200);
+      assert.equal(deliveredEmails.length, 1);
+      const resetOtp = deliveredEmails[0].otp;
+      assert.equal(forgotSend.rawText.includes(resetOtp), false);
+
+      const resetRes = await req('POST', '/api/auth/forgot-password/reset', {
+        body: { channel: 'email', identifier: gmail, otp: resetOtp, newPassword: resetPw },
+      });
+      assert.equal(resetRes.status, 200);
+
+      const oldSessionMe = await req('GET', '/api/auth/me', { token: firstSessionToken });
+      assert.equal(oldSessionMe.status, 401);
+
+      const newPwLogin = await req('POST', '/api/auth/login', {
+        body: { email: gmail, password: resetPw },
+      });
+      assert.equal(newPwLogin.status, 200);
     } finally {
       process.env.NODE_ENV = prevNodeEnv;
-      if (prevDemoEnv === undefined) {
-        delete process.env.MOBILE_OTP_DEMO_MODE;
-      } else {
-        process.env.MOBILE_OTP_DEMO_MODE = prevDemoEnv;
-      }
+      if (prevDemoEnv === undefined) delete process.env.MOBILE_OTP_DEMO_MODE;
+      else process.env.MOBILE_OTP_DEMO_MODE = prevDemoEnv;
+      if (prevMsg91Key === undefined) delete process.env.MSG91_AUTH_KEY;
+      else process.env.MSG91_AUTH_KEY = prevMsg91Key;
+      if (prevMsg91Template === undefined) delete process.env.MSG91_TEMPLATE_ID;
+      else process.env.MSG91_TEMPLATE_ID = prevMsg91Template;
+
       setOtpTestTransportForTests({
         sendEmail: async (mail) => {
           deliveredEmails.push({ to: mail.to, otp: mail.otp });

@@ -21,6 +21,17 @@ import {
   pointToPixel,
   timeframeSeconds,
 } from '../drawings/coords';
+import {
+  CHART_SCALE_OPTIONS,
+  CHART_SCROLL_OPTIONS,
+  computeControlledZoomRange,
+  computeInitialViewportRange,
+  computeSmoothScrollRange,
+  DEFAULT_CANDLE_SPACING_PX,
+  DEFAULT_RIGHT_PAD_BARS,
+  normalizeWheelDelta,
+  type LogicalViewportRange,
+} from '../drawings/chartViewport';
 import { DrawingsSeriesPrimitive } from '../drawings/primitive';
 import {
   DRAWING_COLORS,
@@ -420,24 +431,17 @@ export function TradingChart({
       },
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: { borderColor: chartBorder },
-      handleScroll: {
-        mouseWheel: true,
-        pressedMouseMove: true,
-        horzTouchDrag: true,
-        vertTouchDrag: true,
-      },
-      handleScale: {
-        axisPressedMouseMove: { time: true, price: true },
-        mouseWheel: true,
-        pinch: true,
-      },
+      handleScroll: { ...CHART_SCROLL_OPTIONS },
+      handleScale: { ...CHART_SCALE_OPTIONS },
       kineticScroll: { touch: true, mouse: true },
       timeScale: {
         borderColor: chartBorder,
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 18,
-        minBarSpacing: 0.005,
+        rightOffset: DEFAULT_RIGHT_PAD_BARS,
+        barSpacing: DEFAULT_CANDLE_SPACING_PX,
+        minBarSpacing: 0.5,
+        shiftVisibleRangeOnNewBar: true,
       },
       width: container.clientWidth,
       height: container.clientHeight || 420,
@@ -591,7 +595,67 @@ export function TradingChart({
       renderCrosshairHud(crosshairHudRef.current, barsRef.current[barsRef.current.length - 1]);
     }
 
+    // Smooth rAF wheel controller: Wheel -> horizontal pan; Ctrl+Wheel -> gradual cursor zoom
+    let wheelRafId: number | null = null;
+    let pendingScrollPx = 0;
+    let pendingZoomPx = 0;
+    let lastCursorRatio = 0.7;
+
+    const flushWheelMotion = () => {
+      wheelRafId = null;
+      const activeChart = chartRef.current;
+      if (!activeChart || barsRef.current.length === 0) return;
+      const ts = activeChart.timeScale();
+      const visibleRange = ts.getVisibleLogicalRange();
+      if (!visibleRange) return;
+      let range: LogicalViewportRange = { from: visibleRange.from, to: visibleRange.to };
+      const width = container.clientWidth || 800;
+
+      if (pendingScrollPx !== 0) {
+        range = computeSmoothScrollRange(range, pendingScrollPx, barsRef.current.length, width);
+        pendingScrollPx = 0;
+        ts.setVisibleLogicalRange(range);
+      }
+      if (pendingZoomPx !== 0) {
+        range = computeControlledZoomRange(
+          range,
+          pendingZoomPx,
+          lastCursorRatio,
+          barsRef.current.length,
+          width
+        );
+        pendingZoomPx = 0;
+        ts.setVisibleLogicalRange(range);
+      }
+    };
+
+    const onContainerWheel = (evt: WheelEvent) => {
+      if (!chartRef.current || barsRef.current.length === 0) return;
+      if (dragStateRef.current || brushActiveRef.current) return;
+      const normDelta = normalizeWheelDelta(evt.deltaY, evt.deltaX, evt.deltaMode);
+      if (normDelta === 0) return;
+
+      evt.preventDefault();
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 0) {
+        lastCursorRatio = (evt.clientX - rect.left) / rect.width;
+      }
+
+      if (evt.ctrlKey || evt.metaKey) {
+        pendingZoomPx += normDelta;
+      } else {
+        pendingScrollPx += normDelta;
+      }
+
+      if (wheelRafId === null) {
+        wheelRafId = requestAnimationFrame(flushWheelMotion);
+      }
+    };
+    container.addEventListener('wheel', onContainerWheel, { passive: false });
+
     return () => {
+      container.removeEventListener('wheel', onContainerWheel);
+      if (wheelRafId !== null) cancelAnimationFrame(wheelRafId);
       chart.unsubscribeCrosshairMove(onCrosshairMove as Parameters<typeof chart.subscribeCrosshairMove>[0]);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalChange);
       ro.disconnect();
@@ -668,11 +732,10 @@ export function TradingChart({
     );
 
     const containerWidth = mainRef.current?.clientWidth || 800;
-    const dynamicMinSpacing = Math.max(
-      0.004,
-      Math.min(0.5, ((containerWidth - 60) / Math.max(candles.bars.length, 1)) * 0.7)
-    );
-    chartRef.current.timeScale().applyOptions({ minBarSpacing: dynamicMinSpacing });
+    const initialViewport = computeInitialViewportRange(candles.bars.length, containerWidth);
+    chartRef.current.timeScale().applyOptions({
+      minBarSpacing: initialViewport.minBarSpacing,
+    });
 
     if (isPrependOlder && prevRange) {
       chartRef.current.timeScale().setVisibleLogicalRange({
@@ -692,8 +755,7 @@ export function TradingChart({
       loadedDatasetKeyRef.current = datasetKey;
       olderLoadTriggeredRef.current = 0;
       const totalBars = candles.bars.length;
-      const padBars = Math.max(18, Math.round(totalBars * 0.1));
-      const targetRange = { from: -0.5, to: totalBars - 1 + padBars };
+      const targetRange = initialViewport.range;
       chartRef.current.timeScale().setVisibleLogicalRange(targetRange);
       requestAnimationFrame(() => {
         if (chartRef.current && barsRef.current.length === totalBars) {
@@ -1442,14 +1504,20 @@ export function TradingChart({
     if (dragStateRef.current) {
       const snap = dragStateRef.current.snapshotBeforeDrag;
       dragStateRef.current = null;
-      chart?.applyOptions({ handleScroll: true, handleScale: true });
+      chart?.applyOptions({
+        handleScroll: { ...CHART_SCROLL_OPTIONS },
+        handleScale: { ...CHART_SCALE_OPTIONS },
+      });
       setUndoStack((prev) => [...prev.slice(-39), snap]);
       setRedoStack([]);
       onDrawingsChange([...drawings]);
     }
     if (brushActiveRef.current) {
       brushActiveRef.current = false;
-      chart?.applyOptions({ handleScroll: true, handleScale: true });
+      chart?.applyOptions({
+        handleScroll: { ...CHART_SCROLL_OPTIONS },
+        handleScale: { ...CHART_SCALE_OPTIONS },
+      });
       if (draftRef.current && draftRef.current.points.length >= 2) {
         const finalized = draftRef.current;
         draftRef.current = null;

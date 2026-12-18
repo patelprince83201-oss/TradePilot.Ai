@@ -70,11 +70,41 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
 export const api = {
   // Auth & Security
+  getAuthCapabilities: () =>
+    request<{
+      ok: boolean;
+      emailOtpPrimary: 'GMAIL_SMTP';
+      emailSmtpConfigured: boolean;
+      smsOtpEnabled: boolean;
+      smsProviderActive: 'msg91' | 'twilio' | 'none';
+      demoLoginEnabled: boolean;
+      demoOtpPreviewEnabled: boolean;
+      otpExpirySeconds: number;
+      resendCooldownSeconds: number;
+    }>('/auth/capabilities'),
   me: () => request<{ user: UserProfile }>('/auth/me'),
   login: (email: string, password: string, rememberMe = true) =>
     request<{ user: UserProfile }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password, rememberMe }),
+    }),
+  sendEmailLoginOtp: (email: string) =>
+    request<{
+      ok: boolean;
+      email: string;
+      expiresAt: string;
+      expiresInSeconds: number;
+      cooldownSeconds: number;
+      deliveryMode: string;
+      message: string;
+    }>('/auth/email/login/send-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  verifyEmailLoginOtp: (email: string, otp: string, rememberMe = true) =>
+    request<{ ok: boolean; user: UserProfile }>('/auth/email/login/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email, otp, rememberMe }),
     }),
   registerEmail: (payload: {
     name: string;
@@ -139,8 +169,6 @@ export const api = {
       expiresInSeconds?: number;
       cooldownSeconds?: number;
       deliveryMode: string;
-      demoMode?: boolean;
-      demoOtp?: string;
       message: string;
     }>('/auth/mobile/send-otp', {
       method: 'POST',
@@ -158,8 +186,6 @@ export const api = {
       expiresInSeconds?: number;
       cooldownSeconds?: number;
       deliveryMode: string;
-      demoMode?: boolean;
-      demoOtp?: string;
       message: string;
     }>('/auth/mobile/resend-otp', {
       method: 'POST',
@@ -176,7 +202,6 @@ export const api = {
       verificationToken?: string;
       user?: UserProfile;
       isNewAccount?: boolean;
-      demoMode?: boolean;
     }>(
       '/auth/mobile/verify-otp',
       {

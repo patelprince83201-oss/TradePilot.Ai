@@ -6,7 +6,7 @@ import { config } from '../config.js';
 import { db } from '../db.js';
 import { hashPassword, requireAuth, validateStrongPassword, verifyPassword, verifyVerificationToken, } from '../security.js';
 import { assessSignupRisk, canonicalizeEmail, evaluateAccountAbuseEscalation, } from '../services/abuseService.js';
-import { createUserSession, issueOtpChallenge, maskIdentifier, normalizeMobile, OTP_EXPIRY_SECONDS, OTP_MAX_ATTEMPTS, OTP_RESEND_COOLDOWN_SECONDS, recordSecurityAudit, retrySmsOtpChallenge, revokeAllUserSessions, revokeUserSession, verifyFirebasePhoneToken, verifyOtpChallenge, verifyOtpChallengeAsync, } from '../services/authService.js';
+import { createUserSession, getAuthCapabilities, issueOtpChallenge, maskIdentifier, normalizeMobile, OTP_EXPIRY_SECONDS, OTP_MAX_ATTEMPTS, OTP_RESEND_COOLDOWN_SECONDS, recordSecurityAudit, retrySmsOtpChallenge, revokeAllUserSessions, revokeUserSession, verifyFirebasePhoneToken, verifyOtpChallenge, verifyOtpChallengeAsync, } from '../services/authService.js';
 import { hasMsg91WidgetTransportForTests, isMsg91EmailWidgetConfigured, retryMsg91EmailOtp, sendMsg91EmailOtp, verifyMsg91EmailOtp, } from '../services/msg91Widget.js';
 import { ensurePaperAccount } from '../services/paperTrading.js';
 import { matchesConfiguredOwnerEmail, matchesConfiguredOwnerPhone, resolveAndSyncUserRole, } from '../services/ownerIdentity.js';
@@ -54,6 +54,11 @@ const emailVerifySchema = z.object({
 const emailActivateSchema = z.object({
     email: z.string().trim().email().max(120),
     otp: z.string().trim().regex(/^\d{4,8}$/, 'OTP must be a 4 to 8 digit numeric code'),
+});
+const emailLoginVerifySchema = z.object({
+    email: z.string().trim().email().max(120),
+    otp: z.string().trim().regex(/^\d{6}$/, 'OTP must be a 6-digit numeric code'),
+    rememberMe: z.boolean().optional().default(true),
 });
 const completeEmailRegSchema = z.object({
     verificationToken: z.string().min(10),
@@ -189,15 +194,21 @@ function getReqClientMeta(req) {
         userAgent: req.headers['user-agent'],
     };
 }
+// Public authentication delivery capabilities (no secrets exposed)
+authRouter.get('/capabilities', (_req, res) => {
+    res.json({ ok: true, ...getAuthCapabilities() });
+});
 // ==========================================
-// OPTION A: EMAIL & PASSWORD REGISTRATION + MSG91 EMAIL OTP WIDGET
+// OPTION A: EMAIL & PASSWORD REGISTRATION + GMAIL SMTP EMAIL OTP (PRIMARY)
 // ==========================================
 function shouldUseMsg91Widget() {
-    if (hasMsg91WidgetTransportForTests() || isMsg91EmailWidgetConfigured())
+    if (hasMsg91WidgetTransportForTests())
         return true;
-    // Require MSG91 Widget by default unless explicit SMTP was configured without MSG91
     const { smtpHost, smtpUser, smtpPass } = config.authDelivery;
-    return !(smtpHost && smtpUser && smtpPass);
+    // Always keep real Gmail SMTP as primary when configured
+    if (smtpHost && smtpUser && smtpPass)
+        return false;
+    return isMsg91EmailWidgetConfigured();
 }
 authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
     const parsed = emailRegisterSchema.safeParse(req.body);
@@ -816,6 +827,13 @@ authRouter.post('/mobile/firebase-verify', authStrictLimiter, async (req, res) =
 // OPTION B: MOBILE OTP REGISTRATION & LOGIN
 // ==========================================
 authRouter.post('/mobile/send-otp', otpSendLimiter, async (req, res) => {
+    if (!getAuthCapabilities().smsOtpEnabled) {
+        res.status(503).json({
+            error: 'SMS OTP is disabled on this server because no SMS provider is configured. Please use Email OTP authentication.',
+            code: 'SMS_DISABLED',
+        });
+        return;
+    }
     const parsed = mobileSendSchema.safeParse(req.body);
     if (!parsed.success) {
         res.status(400).json({ error: 'Valid mobile number required (e.g. +919876543210).' });
@@ -865,8 +883,6 @@ authRouter.post('/mobile/send-otp', otpSendLimiter, async (req, res) => {
             userId: existing?.id ?? null,
             ...meta,
         });
-        const isProd = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
-        const showDemo = Boolean(issued.isDemo && issued.demoOtp && !isProd);
         res.json({
             ok: true,
             mobile,
@@ -874,11 +890,7 @@ authRouter.post('/mobile/send-otp', otpSendLimiter, async (req, res) => {
             expiresInSeconds: issued.expiresInSeconds,
             cooldownSeconds: issued.cooldownSeconds,
             deliveryMode: issued.deliveryMode,
-            demoMode: showDemo,
-            ...(showDemo ? { demoOtp: issued.demoOtp } : {}),
-            message: showDemo
-                ? 'Development OTP Mode – No SMS will be sent.'
-                : `SMS OTP sent via ${issued.deliveryMode}.`,
+            message: `SMS OTP sent via ${issued.deliveryMode}.`,
         });
     }
     catch (err) {
@@ -892,6 +904,13 @@ authRouter.post('/mobile/send-otp', otpSendLimiter, async (req, res) => {
     }
 });
 authRouter.post('/mobile/resend-otp', otpSendLimiter, async (req, res) => {
+    if (!getAuthCapabilities().smsOtpEnabled) {
+        res.status(503).json({
+            error: 'SMS OTP is disabled on this server because no SMS provider is configured. Please use Email OTP authentication.',
+            code: 'SMS_DISABLED',
+        });
+        return;
+    }
     const parsed = mobileSendSchema.safeParse(req.body);
     if (!parsed.success) {
         res.status(400).json({ error: 'Valid mobile number required (e.g. +919876543210).' });
@@ -919,8 +938,6 @@ authRouter.post('/mobile/resend-otp', otpSendLimiter, async (req, res) => {
             userId: existing?.id ?? null,
             ...meta,
         });
-        const isProd = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
-        const showDemo = Boolean(retried.isDemo && retried.demoOtp && !isProd);
         res.json({
             ok: true,
             mobile,
@@ -928,11 +945,7 @@ authRouter.post('/mobile/resend-otp', otpSendLimiter, async (req, res) => {
             expiresInSeconds: retried.expiresInSeconds,
             cooldownSeconds: retried.cooldownSeconds,
             deliveryMode: retried.deliveryMode,
-            demoMode: showDemo,
-            ...(showDemo ? { demoOtp: retried.demoOtp } : {}),
-            message: showDemo
-                ? 'Development OTP Mode – No SMS will be sent.'
-                : `SMS OTP resent via ${retried.deliveryMode}.`,
+            message: `SMS OTP resent via ${retried.deliveryMode}.`,
         });
     }
     catch (err) {
@@ -946,6 +959,13 @@ authRouter.post('/mobile/resend-otp', otpSendLimiter, async (req, res) => {
     }
 });
 authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
+    if (!getAuthCapabilities().smsOtpEnabled) {
+        res.status(503).json({
+            error: 'SMS OTP is disabled on this server. Please sign in or register using Email OTP.',
+            code: 'SMS_DISABLED',
+        });
+        return;
+    }
     const parsed = mobileVerifySchema.safeParse(req.body);
     if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid mobile OTP payload.' });
@@ -1379,6 +1399,160 @@ authRouter.post('/login', authStrictLimiter, (req, res) => {
     res.json({ user: getUserProfile(row.id), token });
 });
 // ==========================================
+// LOGIN VIA REAL GMAIL SMTP EMAIL OTP (PRIMARY OTP LOGIN)
+// ==========================================
+authRouter.post('/email/login/send-otp', otpSendLimiter, async (req, res) => {
+    const parsed = emailOtpSchema.safeParse(req.body);
+    if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Valid email address is required.' });
+        return;
+    }
+    const email = parsed.data.email.toLowerCase();
+    const canonicalEmail = canonicalizeEmail(email);
+    const meta = getReqClientMeta(req);
+    const masked = maskIdentifier('email', email);
+    const row = db
+        .prepare('SELECT id, email, email_verified, is_active, abuse_status, locked_until FROM users WHERE email = ? OR canonical_email = ?')
+        .get(email, canonicalEmail);
+    if (!row) {
+        recordSecurityAudit({
+            userId: null,
+            eventType: 'LOGIN_EMAIL_OTP_UNKNOWN',
+            identifierMasked: masked,
+            ...meta,
+            success: false,
+            detail: 'Email OTP login requested for unregistered email',
+        });
+        res.status(404).json({
+            error: 'No verified account found for this email address. Please create an account first.',
+        });
+        return;
+    }
+    if (row.locked_until && new Date(row.locked_until).getTime() > Date.now()) {
+        const minsLeft = Math.ceil((new Date(row.locked_until).getTime() - Date.now()) / 60000);
+        res.status(423).json({
+            error: `Account temporarily locked. Try again in ${minsLeft} minute(s) or reset your password via Email OTP.`,
+        });
+        return;
+    }
+    if ((!row.is_active && row.email_verified) || row.abuse_status === 'SUSPENDED') {
+        res.status(403).json({
+            error: 'This account has been suspended due to security policy violations. Contact support.',
+            code: 'ACCOUNT_SUSPENDED',
+        });
+        return;
+    }
+    if (!row.email_verified || !row.is_active) {
+        res.status(403).json({
+            error: 'Your email address is not verified yet. Please verify your registration OTP first.',
+            code: 'EMAIL_NOT_VERIFIED',
+            email: row.email,
+        });
+        return;
+    }
+    try {
+        const issued = await issueOtpChallenge({
+            channel: 'email',
+            identifier: row.email.toLowerCase(),
+            purpose: 'LOGIN_EMAIL',
+            userId: row.id,
+            ...meta,
+        });
+        res.json({
+            ok: true,
+            email: row.email,
+            expiresAt: issued.expiresAt,
+            expiresInSeconds: issued.expiresInSeconds,
+            cooldownSeconds: issued.cooldownSeconds,
+            deliveryMode: issued.deliveryMode,
+            message: 'Verification code sent successfully to your email.',
+        });
+    }
+    catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to send login verification email.';
+        const status = msg.includes('wait') || msg.includes('Maximum OTP')
+            ? 429
+            : msg.includes('not configured')
+                ? 503
+                : 502;
+        res.status(status).json({ error: msg });
+    }
+});
+authRouter.post('/email/login/verify-otp', authStrictLimiter, (req, res) => {
+    const parsed = emailLoginVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Valid email and 6-digit OTP required.' });
+        return;
+    }
+    const email = parsed.data.email.toLowerCase();
+    const canonicalEmail = canonicalizeEmail(email);
+    const meta = getReqClientMeta(req);
+    const masked = maskIdentifier('email', email);
+    const row = db
+        .prepare('SELECT id, email, role, email_verified, is_active, abuse_status, authentication_methods, locked_until FROM users WHERE email = ? OR canonical_email = ?')
+        .get(email, canonicalEmail);
+    if (!row) {
+        res.status(404).json({ error: 'Account not found. Please register first.' });
+        return;
+    }
+    if (row.locked_until && new Date(row.locked_until).getTime() > Date.now()) {
+        const minsLeft = Math.ceil((new Date(row.locked_until).getTime() - Date.now()) / 60000);
+        res.status(423).json({ error: `Account temporarily locked. Try again in ${minsLeft} minute(s).` });
+        return;
+    }
+    if ((!row.is_active && row.email_verified) || row.abuse_status === 'SUSPENDED') {
+        res.status(403).json({
+            error: 'This account has been suspended due to security policy violations. Contact support.',
+            code: 'ACCOUNT_SUSPENDED',
+        });
+        return;
+    }
+    if (!row.email_verified || !row.is_active) {
+        res.status(403).json({
+            error: 'Your email address is not verified yet.',
+            code: 'EMAIL_NOT_VERIFIED',
+            email: row.email,
+        });
+        return;
+    }
+    try {
+        verifyOtpChallenge({
+            channel: 'email',
+            identifier: row.email.toLowerCase(),
+            purpose: 'LOGIN_EMAIL',
+            otp: parsed.data.otp,
+            userId: row.id,
+            ...meta,
+        });
+    }
+    catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid or expired OTP.' });
+        return;
+    }
+    const methods = mergeAuthMethods(row.authentication_methods, ['email_otp']);
+    db.prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL, authentication_methods = ?, updated_at = ? WHERE id = ?').run(methods, new Date().toISOString(), row.id);
+    ensurePaperAccount(row.id);
+    const effectiveRole = resolveAndSyncUserRole(row.id);
+    const rememberMe = parsed.data.rememberMe !== false;
+    const { token, ttlSeconds } = createUserSession({
+        userId: row.id,
+        emailOrMobile: row.email,
+        role: effectiveRole,
+        ...meta,
+        rememberMe,
+    });
+    recordSecurityAudit({
+        userId: row.id,
+        eventType: 'LOGIN_EMAIL_OTP',
+        identifierMasked: masked,
+        ...meta,
+        success: true,
+        detail: `Signed in via verified Email OTP (rememberMe=${rememberMe})`,
+    });
+    setSessionCookie(res, token, rememberMe, ttlSeconds);
+    res.json({ ok: true, user: getUserProfile(row.id), token });
+});
+// ==========================================
 // FORGOT PASSWORD & ACCOUNT RECOVERY WITH OTP
 // ==========================================
 authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res) => {
@@ -1396,6 +1570,13 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
             .get(identifier, identifier);
     }
     else {
+        if (!getAuthCapabilities().smsOtpEnabled) {
+            res.status(503).json({
+                error: 'SMS OTP is disabled on this server. Please reset your password via Email OTP.',
+                code: 'SMS_DISABLED',
+            });
+            return;
+        }
         const norm = normalizeMobile(identifier, parsed.data.countryCode);
         if (!norm) {
             res.status(400).json({ error: 'Invalid mobile format.' });
@@ -1435,7 +1616,13 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
         });
     }
     catch (err) {
-        res.status(429).json({ error: err instanceof Error ? err.message : 'Unable to send reset OTP.' });
+        const msg = err instanceof Error ? err.message : 'Unable to send reset OTP.';
+        const status = msg.includes('wait') || msg.includes('Maximum OTP')
+            ? 429
+            : msg.includes('not configured') || msg.includes('disabled')
+                ? 503
+                : 502;
+        res.status(status).json({ error: msg });
     }
 });
 authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) => {
@@ -1451,6 +1638,13 @@ authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) =>
     }
     let identifier = parsed.data.identifier.trim().toLowerCase();
     if (parsed.data.channel === 'mobile') {
+        if (!getAuthCapabilities().smsOtpEnabled) {
+            res.status(503).json({
+                error: 'SMS OTP is disabled on this server. Please reset your password via Email OTP.',
+                code: 'SMS_DISABLED',
+            });
+            return;
+        }
         const norm = normalizeMobile(identifier, parsed.data.countryCode);
         if (!norm) {
             res.status(400).json({ error: 'Invalid mobile format.' });
@@ -1460,9 +1654,9 @@ authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) =>
     }
     const user = parsed.data.channel === 'email'
         ? db
-            .prepare('SELECT id, authentication_methods FROM users WHERE email = ? OR recovery_email = ?')
+            .prepare('SELECT id, authentication_methods FROM users WHERE (email = ? AND email_verified = 1) OR recovery_email = ?')
             .get(identifier, identifier)
-        : db.prepare('SELECT id, authentication_methods FROM users WHERE mobile = ?').get(identifier);
+        : db.prepare('SELECT id, authentication_methods FROM users WHERE mobile = ? AND mobile_verified = 1').get(identifier);
     if (!user) {
         res.status(400).json({ error: 'Invalid OTP or recovery identifier.' });
         return;
@@ -1592,6 +1786,13 @@ authRouter.post('/link/email/verify', requireAuth, authStrictLimiter, (req, res)
 });
 // Authenticated Mobile Number Linking (verifies ownership, never auto-merges two accounts)
 authRouter.post('/link/mobile/send-otp', requireAuth, otpSendLimiter, async (req, res) => {
+    if (!getAuthCapabilities().smsOtpEnabled) {
+        res.status(503).json({
+            error: 'SMS OTP is disabled on this server because no SMS provider is configured.',
+            code: 'SMS_DISABLED',
+        });
+        return;
+    }
     const parsed = linkMobileSendSchema.safeParse(req.body);
     if (!parsed.success) {
         res.status(400).json({ error: 'Valid mobile number is required.' });
@@ -1619,8 +1820,6 @@ authRouter.post('/link/mobile/send-otp', requireAuth, otpSendLimiter, async (req
             userId: req.user.userId,
             ...getReqClientMeta(req),
         });
-        const isProd = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
-        const showDemo = Boolean(issued.isDemo && issued.demoOtp && !isProd);
         res.json({
             ok: true,
             mobile,
@@ -1628,15 +1827,26 @@ authRouter.post('/link/mobile/send-otp', requireAuth, otpSendLimiter, async (req
             expiresInSeconds: issued.expiresInSeconds,
             cooldownSeconds: issued.cooldownSeconds,
             deliveryMode: issued.deliveryMode,
-            demoMode: showDemo,
-            ...(showDemo ? { demoOtp: issued.demoOtp } : {}),
         });
     }
     catch (err) {
-        res.status(429).json({ error: err instanceof Error ? err.message : 'Unable to send mobile OTP.' });
+        const msg = err instanceof Error ? err.message : 'Unable to send mobile OTP.';
+        const status = msg.includes('wait') || msg.includes('Maximum OTP')
+            ? 429
+            : msg.includes('not configured') || msg.includes('disabled')
+                ? 503
+                : 502;
+        res.status(status).json({ error: msg });
     }
 });
 authRouter.post('/link/mobile/verify', requireAuth, authStrictLimiter, async (req, res) => {
+    if (!getAuthCapabilities().smsOtpEnabled) {
+        res.status(503).json({
+            error: 'SMS OTP is disabled on this server because no SMS provider is configured.',
+            code: 'SMS_DISABLED',
+        });
+        return;
+    }
     const parsed = linkMobileVerifySchema.safeParse(req.body);
     if (!parsed.success) {
         res.status(400).json({ error: 'Valid mobile number and OTP required.' });
@@ -1758,6 +1968,14 @@ authRouter.post('/recovery/verify', requireAuth, (req, res) => {
 // SANDBOX DEMO LOGIN + SESSION & AUDIT MANAGEMENT
 // ==========================================
 authRouter.post('/demo', (req, res) => {
+    const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+    if (isProdRuntime || process.env.ALLOW_DEV_DEMO_LOGIN === 'false') {
+        res.status(403).json({
+            error: 'Demo authentication mode is disabled in production. Please sign in with a verified Email account.',
+            code: 'DEMO_DISABLED_IN_PRODUCTION',
+        });
+        return;
+    }
     const demoEmail = 'sandbox-trader@tradepilot.local';
     let row = db
         .prepare('SELECT id, email, role FROM users WHERE email = ?')

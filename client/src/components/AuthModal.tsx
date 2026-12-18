@@ -20,10 +20,6 @@ import { isWebOtpSupported, listenForWebOtp } from '../utils/webOtp';
 import type { UserProfile } from '../types';
 
 const IS_PROD_BUILD = Boolean((import.meta as ImportMeta & { env?: { PROD?: boolean } }).env?.PROD);
-const IS_LOCAL_DEV_HOST =
-  typeof window !== 'undefined' &&
-  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
-const ALLOW_DEV_DEMO_BANNER = !IS_PROD_BUILD || IS_LOCAL_DEV_HOST;
 
 interface AuthModalProps {
   open: boolean;
@@ -31,7 +27,13 @@ interface AuthModalProps {
   onSuccess: (user: UserProfile) => void;
 }
 
-type ModalTab = 'LOGIN_EMAIL' | 'LOGIN_MOBILE' | 'REGISTER_EMAIL' | 'REGISTER_MOBILE' | 'FORGOT';
+type ModalTab =
+  | 'LOGIN_EMAIL'
+  | 'LOGIN_EMAIL_OTP'
+  | 'LOGIN_MOBILE'
+  | 'REGISTER_EMAIL'
+  | 'REGISTER_MOBILE'
+  | 'FORGOT';
 
 const COUNTRY_CODES = [
   { code: '+91', label: 'India (+91)' },
@@ -78,8 +80,8 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
   const [resendCooldownSec, setResendCooldownSec] = useState(0);
 
   const [pendingUnverifiedEmail, setPendingUnverifiedEmail] = useState<string | null>(null);
-  const [isMobileDemoMode, setIsMobileDemoMode] = useState(false);
-  const [demoOtpAlert, setDemoOtpAlert] = useState<string | null>(null);
+  const [smsOtpEnabled, setSmsOtpEnabled] = useState(false);
+  const [demoLoginEnabled, setDemoLoginEnabled] = useState(false);
   const [webOtpStatus, setWebOtpStatus] = useState<'idle' | 'listening' | 'filled' | 'manual'>('idle');
   const webOtpAbortRef = useRef<AbortController | null>(null);
   const verifyMobileBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -104,8 +106,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
       setNewPassword('');
       setConfirmNewPassword('');
       setPendingUnverifiedEmail(null);
-      setIsMobileDemoMode(false);
-      setDemoOtpAlert(null);
       setMobileVerificationToken('');
       setInfoMsg('');
       setError('');
@@ -117,6 +117,31 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     return () => {
       webOtpAbortRef.current?.abort();
       webOtpAbortRef.current = null;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void api
+      .getAuthCapabilities()
+      .then((cap) => {
+        if (cancelled) return;
+        const smsOk = Boolean(cap.smsOtpEnabled);
+        setSmsOtpEnabled(smsOk);
+        setDemoLoginEnabled(!IS_PROD_BUILD && Boolean(cap.demoLoginEnabled));
+        if (!smsOk) {
+          setForgotChannel('email');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSmsOtpEnabled(false);
+          setDemoLoginEnabled(false);
+        }
+      });
+    return () => {
+      cancelled = true;
     };
   }, [open]);
 
@@ -137,7 +162,8 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
 
   if (!open) return null;
 
-  const isSignInMode = tab === 'LOGIN_EMAIL' || tab === 'LOGIN_MOBILE';
+  const isSignInMode =
+    tab === 'LOGIN_EMAIL' || tab === 'LOGIN_EMAIL_OTP' || tab === 'LOGIN_MOBILE';
   const isRegisterMode = tab === 'REGISTER_EMAIL' || tab === 'REGISTER_MOBILE';
 
   function startOtpTimers(expiresAtIso?: string, cooldownSeconds = 45, expiresInSeconds = 300) {
@@ -160,8 +186,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     setNewPassword('');
     setConfirmNewPassword('');
     setPendingUnverifiedEmail(null);
-    setIsMobileDemoMode(false);
-    setDemoOtpAlert(null);
     setMobileVerificationToken('');
     setInfoMsg('');
     setError('');
@@ -325,12 +349,55 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     }
   }
 
+  async function handleSendEmailLoginOtp(e?: React.FormEvent) {
+    e?.preventDefault();
+    setError('');
+    setInfoMsg('');
+    if (!email.trim()) {
+      setError('Please enter your registered email address.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.sendEmailLoginOtp(email.trim());
+      setEmail(res.email);
+      setInfoMsg(res.message);
+      setOtp('');
+      startOtpTimers(res.expiresAt, res.cooldownSeconds, res.expiresInSeconds);
+      setStep('OTP');
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.code === 'EMAIL_NOT_VERIFIED') {
+        setPendingUnverifiedEmail(err.email || email);
+      }
+      setError(err instanceof Error ? err.message : 'Unable to send login OTP.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleVerifyEmailLoginOtp(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    if (otp.trim().length !== 6) {
+      setError('Please enter the complete 6-digit OTP from your email.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.verifyEmailLoginOtp(email.trim(), otp.trim(), rememberMe);
+      onSuccess(res.user);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Email OTP verification failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleSendMobileOtp(purpose: 'LOGIN_MOBILE' | 'REGISTER_MOBILE', e?: React.FormEvent) {
     e?.preventDefault();
     setError('');
     setInfoMsg('');
-    setDemoOtpAlert(null);
-    setIsMobileDemoMode(false);
     const validationErr = validateMobileNumberClient(mobile, countryCode);
     if (validationErr) {
       setError(validationErr);
@@ -341,15 +408,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     beginWebOtpBeforeSms();
     try {
       const res = await api.sendMobileOtp(mobile, purpose, countryCode);
-      const devDemo = ALLOW_DEV_DEMO_BANNER && Boolean(res.demoMode && res.demoOtp);
-      if (devDemo) {
-        stopWebOtpListener();
-        setIsMobileDemoMode(true);
-        setDemoOtpAlert(res.demoOtp || null);
-      } else {
-        setIsMobileDemoMode(false);
-        setDemoOtpAlert(null);
-      }
       setInfoMsg(res.message);
       setOtp('');
       startOtpTimers(res.expiresAt, res.cooldownSeconds ?? 45, res.expiresInSeconds ?? 300);
@@ -369,15 +427,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     beginWebOtpBeforeSms();
     try {
       const res = await api.resendMobileOtp(mobile, purpose, countryCode);
-      const devDemo = ALLOW_DEV_DEMO_BANNER && Boolean(res.demoMode && res.demoOtp);
-      if (devDemo) {
-        stopWebOtpListener();
-        setIsMobileDemoMode(true);
-        setDemoOtpAlert(res.demoOtp || null);
-      } else {
-        setIsMobileDemoMode(false);
-        setDemoOtpAlert(null);
-      }
       setInfoMsg(res.message);
       setOtp('');
       startOtpTimers(res.expiresAt, res.cooldownSeconds ?? 45, res.expiresInSeconds ?? 300);
@@ -400,7 +449,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     try {
       const res = await api.verifyMobileOtp(mobile, otp, 'LOGIN_MOBILE', countryCode);
       stopWebOtpListener();
-      setDemoOtpAlert(null);
       if (res.user) {
         onSuccess(res.user);
         onClose();
@@ -423,17 +471,11 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     try {
       const verifyRes = await api.verifyMobileOtp(mobile, otp, 'REGISTER_MOBILE', countryCode);
       stopWebOtpListener();
-      setDemoOtpAlert(null);
       if (!verifyRes.verificationToken) {
         throw new Error('OTP verification failed.');
       }
-      setIsMobileDemoMode(Boolean(verifyRes.demoMode));
       setMobileVerificationToken(verifyRes.verificationToken);
-      setInfoMsg(
-        verifyRes.demoMode
-          ? 'Development Demo OTP accepted (number remains unverified). Enter your full name to finish.'
-          : 'Mobile verified! Enter your full name to complete registration.'
-      );
+      setInfoMsg('Mobile verified! Enter your full name to complete registration.');
       setOtp('');
       setStep('COMPLETE');
     } catch (err) {
@@ -605,13 +647,56 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
         </div>
 
         {/* Channel Sub-tabs for Sign In & Create Account */}
-        {tab !== 'FORGOT' && (
+        {tab !== 'FORGOT' && isSignInMode && (
+          <div className={`grid gap-1.5 text-[11px] ${smsOtpEnabled ? 'grid-cols-3' : 'grid-cols-2'}`}>
+            <button
+              type="button"
+              onClick={() => switchTab('LOGIN_EMAIL')}
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                tab === 'LOGIN_EMAIL'
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
+                  : 'tp-inset tp-border tp-muted hover:tp-text'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5" />
+              Email & Password
+            </button>
+            <button
+              type="button"
+              onClick={() => switchTab('LOGIN_EMAIL_OTP')}
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                tab === 'LOGIN_EMAIL_OTP'
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
+                  : 'tp-inset tp-border tp-muted hover:tp-text'
+              }`}
+            >
+              <Mail className="w-3.5 h-3.5" />
+              Email OTP
+            </button>
+            {smsOtpEnabled && (
+              <button
+                type="button"
+                onClick={() => switchTab('LOGIN_MOBILE')}
+                className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                  tab === 'LOGIN_MOBILE'
+                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
+                    : 'tp-inset tp-border tp-muted hover:tp-text'
+                }`}
+              >
+                <Phone className="w-3.5 h-3.5" />
+                Mobile OTP
+              </button>
+            )}
+          </div>
+        )}
+
+        {tab !== 'FORGOT' && isRegisterMode && smsOtpEnabled && (
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             <button
               type="button"
-              onClick={() => switchTab(isSignInMode ? 'LOGIN_EMAIL' : 'REGISTER_EMAIL')}
+              onClick={() => switchTab('REGISTER_EMAIL')}
               className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
-                tab === 'LOGIN_EMAIL' || tab === 'REGISTER_EMAIL'
+                tab === 'REGISTER_EMAIL'
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
                   : 'tp-inset tp-border tp-muted hover:tp-text'
               }`}
@@ -621,9 +706,9 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
             </button>
             <button
               type="button"
-              onClick={() => switchTab(isSignInMode ? 'LOGIN_MOBILE' : 'REGISTER_MOBILE')}
+              onClick={() => switchTab('REGISTER_MOBILE')}
               className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
-                tab === 'LOGIN_MOBILE' || tab === 'REGISTER_MOBILE'
+                tab === 'REGISTER_MOBILE'
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
                   : 'tp-inset tp-border tp-muted hover:tp-text'
               }`}
@@ -730,7 +815,89 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
           </form>
         )}
 
-        {/* SIGN IN: MOBILE OTP (Auto-creates verified USER account if number is new) */}
+        {/* SIGN IN: EMAIL OTP (Gmail SMTP Primary) */}
+        {tab === 'LOGIN_EMAIL_OTP' && (
+          <form
+            onSubmit={step === 'START' ? handleSendEmailLoginOtp : handleVerifyEmailLoginOtp}
+            className="space-y-3"
+          >
+            {step === 'START' ? (
+              <div>
+                <label className="block text-xs tp-muted mb-1">Registered Email Address</label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 tp-dim absolute left-3 top-2.5" />
+                  <input
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="trader@gmail.com"
+                    className="w-full pl-9 pr-3 py-2 rounded-lg tp-inset border tp-border text-sm tp-text"
+                  />
+                </div>
+                <p className="mt-1.5 text-[11px] tp-dim">
+                  Receive a secure 6-digit login verification code directly in your Gmail inbox.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="rounded-lg border tp-border tp-inset p-2.5 text-xs tp-muted space-y-1">
+                  <div>
+                    OTP sent to: <strong className="tp-text font-mono">{email}</strong>
+                  </div>
+                  <div className="text-[11px] text-sky-400">
+                    Open Gmail on your mobile phone or inbox and enter the 6-digit code received.
+                  </div>
+                </div>
+                {renderOtpTimerBar(() => void handleSendEmailLoginOtp())}
+                <div>
+                  <label className="block text-xs tp-muted mb-1.5">Enter 6-Digit Email OTP</label>
+                  <OtpPinInputs
+                    idPrefix="login-email-otp"
+                    value={otp}
+                    onChange={setOtp}
+                    disabled={busy}
+                    onComplete={() => verifyMobileBtnRef.current?.focus()}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <label className="inline-flex items-center gap-2 tp-muted cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="rounded border-slate-600 accent-sky-500 cursor-pointer"
+                    />
+                    Remember me
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => switchTab('LOGIN_EMAIL_OTP')}
+                    className="text-[11px] tp-muted hover:tp-text underline cursor-pointer"
+                  >
+                    Change email
+                  </button>
+                </div>
+              </>
+            )}
+
+            <button
+              ref={step === 'OTP' ? verifyMobileBtnRef : undefined}
+              type="submit"
+              disabled={busy}
+              className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm cursor-pointer disabled:opacity-50"
+            >
+              {busy
+                ? 'Please wait...'
+                : step === 'START'
+                  ? 'Send Login OTP'
+                  : 'Verify OTP & Sign In'}
+            </button>
+          </form>
+        )}
+
+        {/* SIGN IN: MOBILE OTP (Optional when SMS provider is configured) */}
         {tab === 'LOGIN_MOBILE' && (
           <form
             onSubmit={
@@ -780,37 +947,20 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
               <>
                 <div className="rounded-lg border tp-border tp-inset p-2.5 text-xs tp-muted space-y-1">
                   <div>
-                    {isMobileDemoMode ? 'Mobile number (Demo): ' : 'OTP sent to: '}
+                    OTP sent to:{' '}
                     <strong className="tp-text font-mono">{formatDisplayMobile()}</strong>
                   </div>
-                  {!isMobileDemoMode && webOtpStatus === 'listening' && (
+                  {webOtpStatus === 'listening' && (
                     <div className="text-[11px] text-sky-400">
                       Listening for automatic SMS OTP fill (or type/paste the 6 digits manually).
                     </div>
                   )}
-                  {!isMobileDemoMode && webOtpStatus === 'filled' && (
+                  {webOtpStatus === 'filled' && (
                     <div className="text-[11px] text-emerald-400">
                       OTP automatically filled from SMS.
                     </div>
                   )}
                 </div>
-                {ALLOW_DEV_DEMO_BANNER && isMobileDemoMode && demoOtpAlert && (
-                  <div
-                    role="status"
-                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-300 space-y-1"
-                  >
-                    <div className="font-semibold">Development OTP Mode – No SMS will be sent.</div>
-                    <div>
-                      Demo OTP:{' '}
-                      <strong className="font-mono tracking-[0.2em] text-amber-200 select-all">
-                        {demoOtpAlert}
-                      </strong>{' '}
-                      <span className="text-[11px] text-amber-300/80">
-                        (expires in 5 min; does not mark phone as real SMS-verified)
-                      </span>
-                    </div>
-                  </div>
-                )}
                 {renderOtpTimerBar(() => void handleResendMobileOtp('LOGIN_MOBILE'))}
                 <div>
                   <label className="block text-xs tp-muted mb-1.5">Enter 6-Digit OTP</label>
@@ -1036,37 +1186,20 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
               <>
                 <div className="rounded-lg border tp-border tp-inset p-2.5 text-xs tp-muted space-y-1">
                   <div>
-                    {isMobileDemoMode ? 'Mobile number (Demo): ' : 'SMS OTP sent to: '}
+                    SMS OTP sent to:{' '}
                     <strong className="tp-text font-mono">{formatDisplayMobile()}</strong>
                   </div>
-                  {!isMobileDemoMode && webOtpStatus === 'listening' && (
+                  {webOtpStatus === 'listening' && (
                     <div className="text-[11px] text-sky-400">
                       Listening for automatic SMS OTP fill (or type/paste manually).
                     </div>
                   )}
-                  {!isMobileDemoMode && webOtpStatus === 'filled' && (
+                  {webOtpStatus === 'filled' && (
                     <div className="text-[11px] text-emerald-400">
                       OTP automatically filled from SMS.
                     </div>
                   )}
                 </div>
-                {ALLOW_DEV_DEMO_BANNER && isMobileDemoMode && demoOtpAlert && (
-                  <div
-                    role="status"
-                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-300 space-y-1"
-                  >
-                    <div className="font-semibold">Development OTP Mode – No SMS will be sent.</div>
-                    <div>
-                      Demo OTP:{' '}
-                      <strong className="font-mono tracking-[0.2em] text-amber-200 select-all">
-                        {demoOtpAlert}
-                      </strong>{' '}
-                      <span className="text-[11px] text-amber-300/80">
-                        (expires in 5 min; does not mark phone as real SMS-verified)
-                      </span>
-                    </div>
-                  </div>
-                )}
                 {renderOtpTimerBar(() => void handleResendMobileOtp('REGISTER_MOBILE'))}
                 <div>
                   <label className="block text-xs tp-muted mb-1.5">Enter 6-Digit OTP</label>
@@ -1093,16 +1226,8 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
 
             {step === 'COMPLETE' && (
               <>
-                <div
-                  className={`rounded-lg border p-2.5 text-xs ${
-                    isMobileDemoMode
-                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
-                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
-                  }`}
-                >
-                  {isMobileDemoMode
-                    ? 'Development Demo OTP accepted (number not verified via SMS): '
-                    : 'Mobile verified: '}
+                <div className="rounded-lg border p-2.5 text-xs border-emerald-500/35 bg-emerald-500/10 text-emerald-400">
+                  Mobile verified:{' '}
                   <strong className="font-mono">
                     {mobile.startsWith('+') ? mobile : `${countryCode}${mobile}`}
                   </strong>
@@ -1201,23 +1326,25 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              {(['email', 'mobile'] as const).map((ch) => (
-                <button
-                  key={ch}
-                  type="button"
-                  disabled={step !== 'START'}
-                  onClick={() => setForgotChannel(ch)}
-                  className={`py-1.5 rounded-lg border text-xs capitalize cursor-pointer ${
-                    forgotChannel === ch
-                      ? 'bg-amber-500/15 border-amber-500 text-amber-400 font-semibold'
-                      : 'tp-inset tp-border tp-muted'
-                  }`}
-                >
-                  Via {ch}
-                </button>
-              ))}
-            </div>
+            {smsOtpEnabled && (
+              <div className="grid grid-cols-2 gap-2">
+                {(['email', 'mobile'] as const).map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    disabled={step !== 'START'}
+                    onClick={() => setForgotChannel(ch)}
+                    className={`py-1.5 rounded-lg border text-xs capitalize cursor-pointer ${
+                      forgotChannel === ch
+                        ? 'bg-amber-500/15 border-amber-500 text-amber-400 font-semibold'
+                        : 'tp-inset tp-border tp-muted'
+                    }`}
+                  >
+                    Via {ch}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {forgotChannel === 'email' ? (
               <input
@@ -1318,18 +1445,20 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
           </form>
         )}
 
-        {/* Sandbox Evaluation Quick Access */}
-        <div className="pt-2 border-t tp-border">
-          <button
-            type="button"
-            onClick={handleDemo}
-            disabled={busy}
-            className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/35 text-emerald-400 text-xs font-medium cursor-pointer disabled:opacity-50"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            Sandbox Paper Trader (Quick Evaluation)
-          </button>
-        </div>
+        {/* Sandbox Evaluation Quick Access (strictly disabled in production builds) */}
+        {!IS_PROD_BUILD && demoLoginEnabled && (
+          <div className="pt-2 border-t tp-border">
+            <button
+              type="button"
+              onClick={handleDemo}
+              disabled={busy}
+              className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/35 text-emerald-400 text-xs font-medium cursor-pointer disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Sandbox Paper Trader (Quick Evaluation)
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
