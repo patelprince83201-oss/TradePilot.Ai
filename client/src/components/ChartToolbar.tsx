@@ -142,7 +142,7 @@ export function ChartToolbar({
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b tp-border px-3 py-2 tp-elevated">
       <div className="flex flex-wrap items-center gap-2">
-        {/* Step 8: Three-dot navigation menu button inside chart workspace */}
+        {/* Three-dot navigation menu button inside chart workspace */}
         {onToggleSidebar && !activeFullscreen && (
           <>
             <button
@@ -150,42 +150,45 @@ export function ChartToolbar({
               onClick={onToggleSidebar}
               aria-label="Toggle workspace navigation sidebar"
               title="Open / Close Navigation Sidebar"
-              className={`p-1.5 rounded border cursor-pointer ${
+              className={`tp-press h-7 w-7 inline-flex items-center justify-center rounded-md border cursor-pointer ${
                 sidebarOpen
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
-                  : 'tp-border tp-inset tp-muted hover:tp-text'
+                  : 'tp-border tp-inset tp-muted hover:tp-text hover:border-sky-500/40'
               }`}
             >
               <MoreVertical className="w-3.5 h-3.5" />
             </button>
-            <div className="h-4 w-px bg-slate-500/30" />
+            <div className="h-4 w-px bg-slate-500/25" />
           </>
         )}
 
         {/* Selected Coin Identity at Top-Left of Chart Area (Always Visible, Normal & Fullscreen) */}
         <div
           aria-label="Chart Active Coin Header"
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border tp-border tp-inset shrink-0"
+          className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-lg border tp-border tp-inset shrink-0"
         >
           <span className="text-xs font-semibold tp-text">{coinLabel}</span>
           {instrument?.exchange && (
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-400 uppercase">
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/12 border border-sky-500/30 text-sky-400 uppercase leading-none">
               {instrument.exchange}
             </span>
           )}
         </div>
-        <div className="h-4 w-px bg-slate-500/30" />
+        <div className="h-4 w-px bg-slate-500/25" />
 
-        <div className="flex flex-wrap items-center gap-0.5" title="Candle Interval">
+        <div
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border tp-border tp-inset p-0.5"
+          title="Candle Interval"
+        >
           {supportedTimeframes.map((tf) => (
             <button
               key={tf}
               type="button"
               onClick={() => onTimeframeChange(tf)}
-              className={`px-2 py-1 rounded text-xs font-mono font-medium cursor-pointer ${
+              className={`tp-press h-6 px-2 rounded-md text-[11px] font-mono font-semibold cursor-pointer ${
                 timeframe === tf
-                  ? 'bg-emerald-500/20 text-emerald-500 border border-emerald-500/40'
-                  : 'tp-muted hover:tp-text'
+                  ? 'bg-emerald-500/18 text-emerald-400 border border-emerald-500/40 shadow-xs'
+                  : 'tp-muted hover:tp-text border border-transparent'
               }`}
             >
               {TF_LABEL[tf]}
@@ -195,18 +198,21 @@ export function ChartToolbar({
 
         {!activeFullscreen && (
           <>
-            <div className="h-4 w-px bg-slate-500/30" />
+            <div className="h-4 w-px bg-slate-500/25" />
 
-            <div className="flex flex-wrap items-center gap-0.5" title="Historical Lookback Range">
+            <div
+              className="hidden sm:inline-flex flex-wrap items-center gap-0.5 rounded-lg border tp-border tp-inset p-0.5"
+              title="Historical Lookback Range"
+            >
               {HISTORICAL_RANGES.map((r) => (
                 <button
                   key={r.id}
                   type="button"
                   onClick={() => onHistoricalRangeChange(r.id)}
-                  className={`px-1.5 py-0.5 rounded text-[11px] font-mono cursor-pointer ${
+                  className={`tp-press h-6 px-1.5 rounded-md text-[11px] font-mono cursor-pointer ${
                     historicalRange === r.id
-                      ? 'bg-sky-500/20 text-sky-400 border border-sky-500/40 font-semibold'
-                      : 'tp-dim hover:tp-text'
+                      ? 'bg-sky-500/18 text-sky-400 border border-sky-500/40 font-semibold'
+                      : 'tp-dim hover:tp-text border border-transparent'
                   }`}
                 >
                   {r.label}
@@ -219,7 +225,7 @@ export function ChartToolbar({
                 type="button"
                 disabled={loadingOlderHistory}
                 onClick={() => onLoadOlderHistory(earliestBarTime - 1)}
-                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded border tp-border tp-inset text-[10px] font-mono tp-muted hover:tp-text cursor-pointer disabled:opacity-50"
+                className="tp-press h-7 inline-flex items-center gap-0.5 px-2 rounded-md border tp-border tp-inset text-[10px] font-mono tp-muted hover:tp-text cursor-pointer disabled:opacity-50"
                 title="Load older historical candles"
               >
                 <ChevronLeft className="w-3 h-3" />
@@ -235,7 +241,7 @@ export function ChartToolbar({
         <button
           type="button"
           onClick={onOpenIndicators}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 font-medium text-[11px] cursor-pointer"
+          className="tp-press h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md border border-sky-500/40 bg-sky-500/14 text-sky-400 hover:bg-sky-500/24 font-medium text-[11px] cursor-pointer"
         >
           <Activity className="w-3.5 h-3.5" />
           Indicators{indicatorConfigs.length > 0 ? ` (${indicatorConfigs.length})` : ''}
@@ -248,7 +254,7 @@ export function ChartToolbar({
               type="button"
               disabled={!anyAiVisible}
               onClick={() => (onHideAiDrawings ? onHideAiDrawings() : onToggleAiLevels?.())}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border tp-border tp-inset tp-text hover:border-amber-500/50 text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              className="tp-press h-7 inline-flex items-center gap-1 px-2 rounded-md border tp-border tp-inset tp-text hover:border-amber-500/50 text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               title="Hide AI Entry, SL, TP1/TP2 lines and Risk/Reward boxes"
             >
               <EyeOff className="w-3 h-3" />
@@ -258,7 +264,7 @@ export function ChartToolbar({
               type="button"
               disabled={allAiVisible}
               onClick={() => (onShowAiDrawings ? onShowAiDrawings() : onToggleAiLevels?.())}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              className="tp-press h-7 inline-flex items-center gap-1 px-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               title="Restore all hidden AI drawings cleanly"
             >
               <Eye className="w-3 h-3" />
@@ -268,7 +274,7 @@ export function ChartToolbar({
               <button
                 type="button"
                 onClick={onToggleAiBoxes}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer ${
+                className={`tp-press h-7 inline-flex items-center gap-1 px-2 rounded-md border text-[11px] font-medium cursor-pointer ${
                   showAiBoxes
                     ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
                     : 'tp-border tp-inset tp-muted'
@@ -283,7 +289,7 @@ export function ChartToolbar({
               <button
                 type="button"
                 onClick={() => setConfirmRemoveOpen(true)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/35 text-rose-400 hover:bg-rose-500/10 text-[11px] font-medium cursor-pointer"
+                className="tp-press h-7 inline-flex items-center gap-1 px-2 rounded-md border border-rose-500/35 text-rose-400 hover:bg-rose-500/12 text-[11px] font-medium cursor-pointer"
                 title="Permanently remove AI drawings (keeps report & manual drawings)"
                 aria-label="Remove AI drawings"
               >
@@ -292,7 +298,7 @@ export function ChartToolbar({
               </button>
             )}
             {onRemoveAiAnalysis && confirmRemoveOpen && (
-              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-rose-500/50 bg-rose-500/10 text-[10px]">
+              <div className="tp-animate-scale-in h-7 inline-flex items-center gap-1 px-2 rounded-md border border-rose-500/50 bg-rose-500/12 text-[10px]">
                 <span className="text-rose-300 font-medium">Remove AI drawings?</span>
                 <button
                   type="button"
@@ -300,14 +306,14 @@ export function ChartToolbar({
                     setConfirmRemoveOpen(false);
                     onRemoveAiAnalysis();
                   }}
-                  className="px-1.5 py-0.5 rounded bg-rose-500 text-white font-semibold cursor-pointer"
+                  className="tp-press px-1.5 py-0.5 rounded bg-rose-500 text-white font-semibold cursor-pointer"
                 >
                   Confirm
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmRemoveOpen(false)}
-                  className="px-1.5 py-0.5 rounded tp-inset tp-muted cursor-pointer"
+                  className="tp-press px-1.5 py-0.5 rounded tp-inset tp-muted cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -318,7 +324,7 @@ export function ChartToolbar({
 
         {!activeFullscreen && (
           <>
-            <div className="h-4 w-px bg-slate-500/30 mx-0.5" />
+            <div className="h-4 w-px bg-slate-500/25 mx-0.5" />
 
             <ChartLayoutManager
               layouts={layouts}
@@ -329,7 +335,7 @@ export function ChartToolbar({
               onDefaultLayout={onDefaultLayout}
             />
 
-            <div className="h-4 w-px bg-slate-500/30 mx-0.5" />
+            <div className="h-4 w-px bg-slate-500/25 mx-0.5" />
           </>
         )}
 

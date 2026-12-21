@@ -39,7 +39,7 @@ watchlistRouter.post('/', (req: AuthenticatedRequest, res) => {
     .prepare('SELECT COUNT(*) as cnt FROM watchlists WHERE user_id = ?')
     .get(req.user!.userId) as { cnt: number };
 
-  if (count.cnt >= plan.maxWatchlistSymbols) {
+  if (req.user!.role !== 'admin' && count.cnt >= plan.maxWatchlistSymbols) {
     res.status(403).json({
       error: `Watchlist limit (${plan.maxWatchlistSymbols}) reached for your ${plan.name} plan.`,
     });

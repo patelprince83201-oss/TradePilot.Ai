@@ -51,7 +51,7 @@ alertsRouter.post('/', (req: AuthenticatedRequest, res) => {
     .prepare("SELECT COUNT(*) as cnt FROM alerts WHERE user_id = ? AND status = 'active'")
     .get(req.user!.userId) as { cnt: number };
 
-  if (activeCount.cnt >= plan.maxActiveAlerts) {
+  if (req.user!.role !== 'admin' && activeCount.cnt >= plan.maxActiveAlerts) {
     res.status(403).json({
       error: `Active alert limit reached (${plan.maxActiveAlerts}) for your ${plan.name} plan.`,
     });

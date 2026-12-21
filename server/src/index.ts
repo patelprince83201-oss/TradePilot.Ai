@@ -1,3 +1,5 @@
+// Load and validate environment configuration before importing local services/routes.
+import { config } from './config.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,9 +8,9 @@ import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
-import { config } from './config.js';
 import { initDatabase } from './db.js';
 import { attachUser } from './security.js';
+import { verifyEmailProviderOnStartup } from './services/authService.js';
 import { authRouter } from './routes/auth.js';
 import { marketsRouter } from './routes/markets.js';
 import { connectionsRouter } from './routes/connections.js';
@@ -23,7 +25,6 @@ import { indicatorConfigsRouter } from './routes/indicatorConfigs.js';
 import { journalRouter } from './routes/journal.js';
 import { newsRouter } from './routes/news.js';
 import { adminRouter } from './routes/admin.js';
-import { verifyEmailProviderOnStartup } from './services/authService.js';
 import {
   httpsEnforcementMiddleware,
   logStructured,
@@ -85,6 +86,8 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'TradePilot API',
+    wsPath: '/ws',
+    port: config.port,
     mode: 'ANALYSIS_ALERTS_AND_PAPER_TRADING_ONLY',
     automaticLiveExecution: false,
     httpsEnforced: config.security.enforceHttps,
@@ -132,8 +135,21 @@ app.use(
 const server = http.createServer(app);
 const cleanupWs = attachWebSocketServer(server);
 
-server.listen(config.port, () => {
-  console.log(`TradePilot API + WS listening on http://localhost:${config.port}`);
+server.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(
+      `[TradePilot Startup Error] Port ${config.port} is already in use. Stop the existing backend instance before starting a new one.`
+    );
+  } else {
+    console.error('[TradePilot Server Error]', err.message);
+  }
+  process.exit(1);
+});
+
+server.listen(config.port, config.host, () => {
+  console.log(
+    `TradePilot API + WS listening on http://localhost:${config.port} (bound ${config.host}:${config.port})`
+  );
   void verifyEmailProviderOnStartup().then((status) => {
     if (status.status === 'verified') {
       console.log(`[TradePilot Email] ${status.detail}`);
@@ -143,7 +159,15 @@ server.listen(config.port, () => {
   });
 });
 
-process.on('SIGINT', () => {
+let shuttingDown = false;
+function gracefulShutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.info(`[TradePilot] Received ${signal}; closing WebSocket and HTTP servers cleanly.`);
   cleanupWs();
   server.close(() => process.exit(0));
-});
+  setTimeout(() => process.exit(0), 2500).unref();
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

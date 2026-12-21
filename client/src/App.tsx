@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -20,7 +20,6 @@ import {
   Radio,
   RefreshCw,
   ScanLine,
-  Search,
   Settings,
   ShieldCheck,
   Star,
@@ -46,6 +45,7 @@ import { SubscriptionsView } from './components/SubscriptionsView';
 import { SidebarDrawer } from './components/SidebarDrawer';
 import { TradeJournalView } from './components/TradeJournalView';
 import { TradingChart } from './components/TradingChart';
+import { IconButton, PriceDisplay, SearchInput } from './components/ui';
 import { WatchlistView } from './components/WatchlistView';
 import { useTheme } from './theme';
 import type { ChartDrawing } from './drawings/types';
@@ -131,11 +131,70 @@ function readPersistedAiStore(): PersistedAiStore {
 
 function writePersistedAiStore(store: PersistedAiStore): void {
   try {
-    localStorage.setItem(LOCAL_AI_STATE_KEY, JSON.stringify(store));
+    const keys = Object.keys(store.bySymbol);
+    const trimmedStore: PersistedAiStore =
+      keys.length > 30
+        ? {
+            autoHideMs: store.autoHideMs,
+            bySymbol: Object.fromEntries(keys.slice(-30).map((k) => [k, store.bySymbol[k]])),
+          }
+        : store;
+    localStorage.setItem(LOCAL_AI_STATE_KEY, JSON.stringify(trimmedStore));
   } catch {
     // Ignore quota failure
   }
 }
+
+const LiveFreshnessBadge = memo(function LiveFreshnessBadge({
+  wsConnected,
+  quoteStatus,
+  latestUpdateIso,
+}: {
+  wsConnected: boolean;
+  quoteStatus: string | undefined;
+  latestUpdateIso: string | null;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 2000);
+    return () => clearInterval(t);
+  }, []);
+
+  const freshnessSeconds = latestUpdateIso
+    ? Math.max(0, Math.floor((nowMs - new Date(latestUpdateIso).getTime()) / 1000))
+    : null;
+
+  const freshnessStatus: 'LIVE' | 'DELAYED' | 'DISCONNECTED' | 'UNCONFIGURED' = !wsConnected
+    ? 'DISCONNECTED'
+    : !quoteStatus || quoteStatus === 'UNCONFIGURED_LICENSED_FEED'
+      ? 'UNCONFIGURED'
+      : quoteStatus !== 'LIVE'
+        ? 'DISCONNECTED'
+        : freshnessSeconds !== null && freshnessSeconds > 15
+          ? 'DELAYED'
+          : 'LIVE';
+
+  return (
+    <div
+      className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border ${
+        freshnessStatus === 'LIVE'
+          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500'
+          : freshnessStatus === 'DELAYED' || freshnessStatus === 'UNCONFIGURED'
+            ? 'bg-amber-500/10 border-amber-500/30 text-amber-500'
+            : 'bg-rose-500/10 border-rose-500/30 text-rose-500'
+      }`}
+    >
+      <Radio className="w-3 h-3" />
+      {freshnessStatus === 'LIVE'
+        ? `LIVE (${freshnessSeconds ?? 0}s)`
+        : freshnessStatus === 'DELAYED'
+          ? `DELAYED (${freshnessSeconds}s)`
+          : freshnessStatus === 'UNCONFIGURED'
+            ? 'KEY REQ.'
+            : 'DISCONNECTED'}
+    </div>
+  );
+});
 
 export function App() {
   const { preference, setPreference } = useTheme();
@@ -501,14 +560,8 @@ export function App() {
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  // WebSocket live stream with exponential backoff
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  // WebSocket live stream with exponential backoff (no 2s App-level timer re-rendering charts)
   const [remoteSearchResults, setRemoteSearchResults] = useState<MarketInstrument[] | null>(null);
-
-  useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 2000);
-    return () => clearInterval(t);
-  }, []);
 
   useEffect(() => {
     const q = topSearch.trim();
@@ -532,9 +585,59 @@ export function App() {
     let connectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let wsFlushRafId: number | null = null;
+    const pendingQuotePatches: Record<string, QuoteSnapshot> = {};
+    let hasPendingQuotes = false;
+    let pendingCandle: {
+      symbol: string;
+      timeframe: Timeframe;
+      bar: OhlcvBar;
+      lastUpdated: string;
+    } | null = null;
     let attempt = 0;
     let disposed = false;
     let lastServerActivity = Date.now();
+    let healthAbortController: AbortController | null = null;
+    let isConnectingAttempt = false;
+
+    function scheduleReconnect(reason: string) {
+      if (disposed) return;
+      const baseDelay = Math.min(30000, Math.pow(2, Math.min(attempt, 4)) * 1000 + 500);
+      const jitter = Math.floor(Math.random() * 400);
+      const delayMs = baseDelay + jitter;
+      attempt += 1;
+      console.warn(`[TradePilot WS] ${reason}; reconnecting in ${delayMs}ms (attempt ${attempt})`);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        void connect();
+      }, delayMs);
+    }
+
+    async function isBackendHealthy(): Promise<boolean> {
+      if (healthAbortController) {
+        healthAbortController.abort();
+      }
+      const controller = new AbortController();
+      healthAbortController = controller;
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch('/api/health', {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!res.ok) return false;
+        const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+        return Boolean(data?.ok);
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timeoutId);
+        if (healthAbortController === controller) {
+          healthAbortController = null;
+        }
+      }
+    }
 
     function stopTimers() {
       if (connectTimer) {
@@ -551,8 +654,8 @@ export function App() {
       }
     }
 
-    function connect() {
-      if (disposed) return;
+    async function connect() {
+      if (disposed || isConnectingAttempt) return;
       if (
         wsRef.current &&
         (wsRef.current.readyState === WebSocket.OPEN ||
@@ -561,9 +664,27 @@ export function App() {
         return;
       }
 
-      const socket = new WebSocket(wsUrl);
-      ws = socket;
-      wsRef.current = socket;
+      isConnectingAttempt = true;
+      try {
+        const healthy = await isBackendHealthy();
+        if (disposed) return;
+        if (!healthy) {
+          setWsConnected(false);
+          scheduleReconnect('Backend /api/health not ready');
+          return;
+        }
+
+        if (
+          wsRef.current &&
+          (wsRef.current.readyState === WebSocket.OPEN ||
+            wsRef.current.readyState === WebSocket.CONNECTING)
+        ) {
+          return;
+        }
+
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        wsRef.current = socket;
 
       socket.onopen = () => {
         if (disposed) {
@@ -625,15 +746,7 @@ export function App() {
         setWsConnected(false);
         if (disposed) return;
 
-        const baseDelay = Math.min(30000, Math.pow(2, Math.min(attempt, 4)) * 1000 + 1000);
-        const jitter = Math.floor(Math.random() * 400);
-        const delayMs = baseDelay + jitter;
-        attempt += 1;
-        console.warn(
-          `[TradePilot WS] Closed (code=${evt.code}); reconnecting in ${delayMs}ms (attempt ${attempt})`
-        );
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(connect, delayMs);
+        scheduleReconnect(`Closed (code=${evt.code})`);
       };
 
       socket.onerror = () => {
@@ -659,20 +772,51 @@ export function App() {
             return;
           }
           if (msg.type === 'QUOTES_UPDATE' && msg.quotes) {
-            setQuotesMap((prev) => {
-              const copy = { ...prev };
-              for (const q of msg.quotes!) {
-                copy[q.symbol] = q;
-              }
-              return copy;
-            });
+            for (const q of msg.quotes) {
+              pendingQuotePatches[q.symbol] = q;
+            }
+            hasPendingQuotes = true;
+            if (wsFlushRafId === null) {
+              wsFlushRafId = requestAnimationFrame(() => {
+                wsFlushRafId = null;
+                if (disposed) return;
+                if (hasPendingQuotes) {
+                  hasPendingQuotes = false;
+                  const batch = { ...pendingQuotePatches };
+                  for (const k of Object.keys(pendingQuotePatches)) delete pendingQuotePatches[k];
+                  setQuotesMap((prev) => ({ ...prev, ...batch }));
+                }
+                if (pendingCandle) {
+                  const nextBar = pendingCandle;
+                  pendingCandle = null;
+                  setLiveBarUpdate(nextBar);
+                }
+              });
+            }
           } else if (msg.type === 'CANDLE_UPDATE' && msg.symbol && msg.timeframe && msg.bar) {
-            setLiveBarUpdate({
+            pendingCandle = {
               symbol: msg.symbol,
               timeframe: msg.timeframe,
               bar: msg.bar,
               lastUpdated: msg.lastUpdated || new Date().toISOString(),
-            });
+            };
+            if (wsFlushRafId === null) {
+              wsFlushRafId = requestAnimationFrame(() => {
+                wsFlushRafId = null;
+                if (disposed) return;
+                if (hasPendingQuotes) {
+                  hasPendingQuotes = false;
+                  const batch = { ...pendingQuotePatches };
+                  for (const k of Object.keys(pendingQuotePatches)) delete pendingQuotePatches[k];
+                  setQuotesMap((prev) => ({ ...prev, ...batch }));
+                }
+                if (pendingCandle) {
+                  const nextBar = pendingCandle;
+                  pendingCandle = null;
+                  setLiveBarUpdate(nextBar);
+                }
+              });
+            }
           } else if (
             msg.type === 'WS_RECONCILED' &&
             msg.symbol &&
@@ -702,14 +846,27 @@ export function App() {
           // Ignore malformed WS message
         }
       };
+      } finally {
+        isConnectingAttempt = false;
+      }
     }
 
     // Small defer prevents React 19 StrictMode dev double-mount from aborting mid-handshake (ECONNABORTED/ECONNRESET)
-    connectTimer = setTimeout(connect, 60);
+    connectTimer = setTimeout(() => {
+      void connect();
+    }, 60);
 
     return () => {
       disposed = true;
       stopTimers();
+      if (wsFlushRafId !== null) {
+        cancelAnimationFrame(wsFlushRafId);
+        wsFlushRafId = null;
+      }
+      if (healthAbortController) {
+        healthAbortController.abort();
+        healthAbortController = null;
+      }
       lastSentSubRef.current = null;
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.close(1000, 'Client cleanup');
@@ -758,22 +915,134 @@ export function App() {
       ? liveBarUpdate.lastUpdated
       : selectedQuote?.timestamp || candles?.lastUpdated || null;
 
-  const freshnessSeconds = latestUpdateIso
-    ? Math.max(0, Math.floor((nowMs - new Date(latestUpdateIso).getTime()) / 1000))
-    : null;
-
   const freshnessStatus: 'LIVE' | 'DELAYED' | 'DISCONNECTED' | 'UNCONFIGURED' = !wsConnected
     ? 'DISCONNECTED'
     : !selectedQuote || selectedQuote.status === 'UNCONFIGURED_LICENSED_FEED'
       ? 'UNCONFIGURED'
       : selectedQuote.status !== 'LIVE'
         ? 'DISCONNECTED'
-        : freshnessSeconds !== null && freshnessSeconds > 15
-          ? 'DELAYED'
-          : 'LIVE';
+        : 'LIVE';
+  const freshnessSeconds: number | null = null;
 
-  const supportedTimeframes =
-    candles?.supportedTimeframes || selectedQuote?.supportedTimeframes || ALL_TFS;
+  const supportedTimeframes = useMemo(
+    () => candles?.supportedTimeframes || selectedQuote?.supportedTimeframes || ALL_TFS,
+    [candles?.supportedTimeframes, selectedQuote?.supportedTimeframes]
+  );
+
+  const chartHandlersRef = useRef({
+    loadSymbolDetails,
+    handleLoadOlderHistory,
+    handleIndicatorConfigsChange,
+    handleSaveIndicatorPreset,
+    handleLoadIndicatorPreset,
+    handleDeleteIndicatorPreset,
+    handleDrawingsChange,
+    handleSaveLayout,
+    handleLoadLayout,
+    handleDeleteLayout,
+    handleResetLayout,
+    handleDefaultLayout,
+    handleHideAiDrawings,
+    handleShowAiDrawings,
+    handleRemoveAiDrawings,
+    selectSymbolAndOpenChart,
+    toggleWatchlist,
+    refreshQuotes,
+    selectedSymbol,
+    timeframe,
+    historicalRange,
+  });
+  chartHandlersRef.current = {
+    loadSymbolDetails,
+    handleLoadOlderHistory,
+    handleIndicatorConfigsChange,
+    handleSaveIndicatorPreset,
+    handleLoadIndicatorPreset,
+    handleDeleteIndicatorPreset,
+    handleDrawingsChange,
+    handleSaveLayout,
+    handleLoadLayout,
+    handleDeleteLayout,
+    handleResetLayout,
+    handleDefaultLayout,
+    handleHideAiDrawings,
+    handleShowAiDrawings,
+    handleRemoveAiDrawings,
+    selectSymbolAndOpenChart,
+    toggleWatchlist,
+    refreshQuotes,
+    selectedSymbol,
+    timeframe,
+    historicalRange,
+  };
+
+  const onChartTimeframeChange = useCallback((tf: Timeframe) => {
+    setFocusTimestamp(null);
+    setTimeframe(tf);
+  }, []);
+  const onChartHistoricalRangeChange = useCallback((r: HistoricalRangePreset) => {
+    setFocusTimestamp(null);
+    setHistoricalRange(r);
+  }, []);
+  const onChartLoadOlderHistory = useCallback(
+    (beforeTimeSec: number) => chartHandlersRef.current.handleLoadOlderHistory(beforeTimeSec),
+    []
+  );
+  const onChartIndicatorConfigsChange = useCallback(
+    (next: IndicatorConfig[]) => chartHandlersRef.current.handleIndicatorConfigsChange(next),
+    []
+  );
+  const onChartSaveIndicatorPreset = useCallback(
+    (name: string) => chartHandlersRef.current.handleSaveIndicatorPreset(name),
+    []
+  );
+  const onChartLoadIndicatorPreset = useCallback(
+    (preset: IndicatorPreset) => chartHandlersRef.current.handleLoadIndicatorPreset(preset),
+    []
+  );
+  const onChartDeleteIndicatorPreset = useCallback(
+    (id: string) => chartHandlersRef.current.handleDeleteIndicatorPreset(id),
+    []
+  );
+  const onChartDrawingsChange = useCallback(
+    (next: ChartDrawing[]) => chartHandlersRef.current.handleDrawingsChange(next),
+    []
+  );
+  const onChartSaveLayout = useCallback(
+    (name: string) => chartHandlersRef.current.handleSaveLayout(name),
+    []
+  );
+  const onChartLoadLayout = useCallback(
+    (layout: SavedChartLayout) => chartHandlersRef.current.handleLoadLayout(layout),
+    []
+  );
+  const onChartDeleteLayout = useCallback(
+    (id: string) => chartHandlersRef.current.handleDeleteLayout(id),
+    []
+  );
+  const onChartResetLayout = useCallback(() => chartHandlersRef.current.handleResetLayout(), []);
+  const onChartDefaultLayout = useCallback(() => chartHandlersRef.current.handleDefaultLayout(), []);
+  const onChartToggleSidebar = useCallback(() => setSidebarOpen((v) => !v), []);
+  const onChartRetry = useCallback(() => {
+    const h = chartHandlersRef.current;
+    return h.loadSymbolDetails(h.selectedSymbol, h.timeframe, h.historicalRange);
+  }, []);
+  const onChartOpenLicensing = useCallback(() => setActiveNav('SETTINGS'), []);
+  const onChartHideAiDrawings = useCallback(() => chartHandlersRef.current.handleHideAiDrawings(), []);
+  const onChartShowAiDrawings = useCallback(() => chartHandlersRef.current.handleShowAiDrawings(), []);
+  const onChartRemoveAiDrawings = useCallback(() => chartHandlersRef.current.handleRemoveAiDrawings(), []);
+  const onChartToggleAiLevels = useCallback(() => setShowAiLevels((v) => !v), []);
+  const onChartToggleAiBoxes = useCallback(() => setShowAiBoxes((v) => !v), []);
+  const onSelectorSelectSymbol = useCallback(
+    (sym: string) => chartHandlersRef.current.selectSymbolAndOpenChart(sym),
+    []
+  );
+  const onSelectorToggleWatchlist = useCallback(
+    (sym: string) => chartHandlersRef.current.toggleWatchlist(sym),
+    []
+  );
+  const onSelectorToggleCurrency = useCallback(() => setShowInrForCrypto((v) => !v), []);
+  const onSelectorRefreshQuotes = useCallback(() => chartHandlersRef.current.refreshQuotes(), []);
 
   useEffect(() => {
     if (supportedTimeframes.length > 0 && !supportedTimeframes.includes(timeframe)) {
@@ -887,11 +1156,15 @@ export function App() {
       api.saveDrawings(pending.symbol, pending.drawings).catch(() => {});
     }
 
-    const inst = catalog.find((c) => c.symbol === symbol);
+    const normQuery = symbol.trim().toUpperCase();
+    const inst = catalog.find(
+      (c) => c.symbol.toUpperCase() === normQuery || c.deltaSymbol?.toUpperCase() === normQuery
+    );
+    const resolvedSymbol = inst ? inst.symbol : normQuery;
     if (inst) setMarketCategory(inst.market);
     setFocusTimestamp(null);
-    setSelectedSymbol(symbol);
-    const saved = readPersistedAiStore().bySymbol[symbol];
+    setSelectedSymbol(resolvedSymbol);
+    const saved = readPersistedAiStore().bySymbol[resolvedSymbol];
     if (saved?.analysis) {
       setAiAnalysis(saved.analysis);
       setAiDrawingsActive(saved.drawingsActive);
@@ -903,6 +1176,11 @@ export function App() {
     } else {
       setAiAnalysis(null);
       setAiDrawingsActive(true);
+      setShowAiLevels(true);
+      setShowAiTp1(true);
+      setShowAiTp2(true);
+      setShowAiSl(true);
+      setShowAiBoxes(true);
     }
     setAiDrawingNotice(null);
     setSearchDropdownOpen(false);
@@ -1217,60 +1495,52 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col tp-bg tp-text">
-      {/* Top Bar: Brand, Market Search & Symbol Selector, Theme & Auth */}
-      <header className="sticky top-0 z-40 border-b tp-border tp-surface h-14 px-3 sm:px-4 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
+      {/* Top Bar: Brand, Global Asset Search, Live Stream Status, Theme & Auth */}
+      <header className="sticky top-0 z-40 border-b tp-border tp-surface/95 backdrop-blur-md h-14 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 overflow-x-clip">
+        <div className="flex items-center gap-2 shrink-0">
+          <IconButton
+            active={sidebarOpen}
             onClick={() => setSidebarOpen((v) => !v)}
-            className={`p-2 rounded-lg border cursor-pointer ${
-              sidebarOpen
-                ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
-                : 'tp-border tp-inset tp-muted hover:tp-text'
-            }`}
             aria-label="Toggle navigation sidebar"
             title="Navigation Menu"
           >
             <MoreVertical className="w-4 h-4" />
-          </button>
+          </IconButton>
 
           <button
             onClick={() => setActiveNav('DASHBOARD')}
-            className="flex items-center gap-2 cursor-pointer"
+            className="tp-press flex items-center gap-2 cursor-pointer"
           >
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-500 flex items-center justify-center text-slate-950 font-bold text-xs">
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-400 to-sky-500 flex items-center justify-center text-slate-950 font-bold text-xs shadow-sm shrink-0">
               TP
             </div>
-            <div className="text-left">
+            <div className="text-left hidden sm:block">
               <div className="text-sm font-bold tracking-tight tp-text flex items-center gap-2">
                 TradePilot
-                <span className="hidden xl:inline-block text-[10px] font-mono font-medium px-2 py-0.5 rounded bg-amber-500/15 text-amber-500 border border-amber-500/30">
-                  PAPER & ANALYSIS ONLY
+                <span className="hidden xl:inline-block text-[10px] font-mono font-medium px-2 py-0.5 rounded-md bg-sky-500/12 text-sky-400 border border-sky-500/25">
+                  TERMINAL
                 </span>
               </div>
             </div>
           </button>
         </div>
 
-        {/* Top Market Search & Symbol Selector */}
-        <div ref={searchBoxRef} className="relative flex-1 max-w-md">
-          <div className="relative">
-            <Search className="w-4 h-4 tp-dim absolute left-3 top-2.5" />
-            <input
-              type="text"
-              value={topSearch}
-              onFocus={() => setSearchDropdownOpen(true)}
-              onChange={(e) => {
-                setTopSearch(e.target.value);
-                setSearchDropdownOpen(true);
-              }}
-              placeholder={`Search symbols (Active: ${selectedInstrument.symbol})...`}
-              className="w-full pl-9 pr-3 py-1.5 rounded-lg border tp-border tp-inset text-xs tp-text focus:outline-none focus:border-sky-500"
-            />
-          </div>
+        {/* Top Market Search & Quick Switcher */}
+        <div ref={searchBoxRef} className="relative flex-1 min-w-0 max-w-md">
+          <SearchInput
+            value={topSearch}
+            onFocus={() => setSearchDropdownOpen(true)}
+            onChange={(e) => {
+              setTopSearch(e.target.value);
+              setSearchDropdownOpen(true);
+            }}
+            onClear={() => setTopSearch('')}
+            placeholder={`Search coins & stocks (Active: ${selectedInstrument.symbol})...`}
+            aria-label="Global instrument search"
+          />
 
           {searchDropdownOpen && (
-            <div className="absolute left-0 right-0 mt-1.5 rounded-xl border tp-border tp-surface shadow-2xl max-h-80 overflow-y-auto z-50 divide-y tp-border">
+            <div className="tp-animate-scale-in absolute left-0 right-0 mt-1.5 rounded-xl border tp-border tp-surface shadow-2xl max-h-80 overflow-y-auto z-50 divide-y tp-border">
               {topSearchMatches.length === 0 ? (
                 <div className="p-4 text-center text-xs tp-muted">
                   No matching instruments found.
@@ -1283,24 +1553,26 @@ export function App() {
                       key={inst.symbol}
                       type="button"
                       onClick={() => selectSymbolAndOpenChart(inst.symbol, true)}
-                      className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-slate-500/10 cursor-pointer"
+                      className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-slate-500/10 transition-colors cursor-pointer"
                     >
-                      <div>
-                        <div className="text-xs font-mono font-semibold tp-text">
-                          {inst.symbol}{' '}
-                          <span className="text-[10px] tp-dim font-normal">({inst.exchange})</span>
+                      <div className="min-w-0 pr-2">
+                        <div className="text-xs font-mono font-semibold tp-text flex items-center gap-1.5">
+                          <span>{inst.symbol}</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded tp-inset border tp-border tp-dim font-normal">
+                            {inst.exchange}
+                          </span>
                         </div>
-                        <div className="text-[11px] tp-muted">{inst.displayName}</div>
+                        <div className="text-[11px] tp-muted truncate">{inst.displayName}</div>
                       </div>
-                      <div className="text-right font-mono text-xs">
-                        <div className="tp-text">{formatDisplayPrice(q)}</div>
+                      <div className="text-right font-mono text-xs shrink-0">
+                        <div className="tp-text font-semibold">{formatDisplayPrice(q)}</div>
                         <div
-                          className={`text-[10px] ${
+                          className={`text-[10px] font-medium ${
                             q?.changePercent === null || q?.changePercent === undefined
                               ? 'text-amber-500'
                               : q.changePercent >= 0
-                                ? 'text-emerald-500'
-                                : 'text-rose-500'
+                                ? 'text-emerald-400'
+                                : 'text-rose-400'
                           }`}
                         >
                           {q?.changePercent !== null && q?.changePercent !== undefined
@@ -1317,11 +1589,11 @@ export function App() {
         </div>
 
         {/* Right Header Controls */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={cycleTheme}
             title={`Theme: ${preference} (click to switch)`}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border tp-border tp-inset text-xs tp-muted hover:tp-text cursor-pointer"
+            className="tp-press h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border tp-border tp-inset text-xs tp-muted hover:tp-text hover:border-sky-500/40 cursor-pointer"
           >
             {preference === 'dark' ? (
               <Moon className="w-3.5 h-3.5" />
@@ -1333,24 +1605,11 @@ export function App() {
             <span className="hidden md:inline capitalize">{preference}</span>
           </button>
 
-          <div
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border ${
-              freshnessStatus === 'LIVE'
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500'
-                : freshnessStatus === 'DELAYED' || freshnessStatus === 'UNCONFIGURED'
-                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-500'
-                  : 'bg-rose-500/10 border-rose-500/30 text-rose-500'
-            }`}
-          >
-            <Radio className="w-3 h-3" />
-            {freshnessStatus === 'LIVE'
-              ? `LIVE (${freshnessSeconds ?? 0}s)`
-              : freshnessStatus === 'DELAYED'
-                ? `DELAYED (${freshnessSeconds}s)`
-                : freshnessStatus === 'UNCONFIGURED'
-                  ? 'KEY REQ.'
-                  : 'DISCONNECTED'}
-          </div>
+          <LiveFreshnessBadge
+            wsConnected={wsConnected}
+            quoteStatus={selectedQuote?.status}
+            latestUpdateIso={latestUpdateIso}
+          />
 
           {user ? (
             <div className="flex items-center gap-2">
@@ -1358,7 +1617,7 @@ export function App() {
                 onClick={() =>
                   setActiveNav(user.role === 'admin' ? 'ADMIN_SECURITY' : 'SUBSCRIPTION')
                 }
-                className="text-right cursor-pointer leading-tight"
+                className="tp-press text-right cursor-pointer leading-tight px-2 py-1 rounded-lg hover:bg-slate-500/10"
                 title={
                   user.role === 'admin'
                     ? 'Open Admin Control Dashboard'
@@ -1378,11 +1637,11 @@ export function App() {
                   </span>
                 </div>
                 <div
-                  className={`text-[10px] font-mono uppercase ${
+                  className={`hidden sm:block text-[10px] font-mono uppercase ${
                     user.role === 'admin' || user.subscription.isPaidActive
-                      ? 'text-emerald-500'
+                      ? 'text-emerald-400'
                       : (user.subscription.credits?.freeRemaining ?? 10) > 0
-                        ? 'text-emerald-500'
+                        ? 'text-emerald-400'
                         : 'text-rose-400'
                   }`}
                 >
@@ -1393,22 +1652,22 @@ export function App() {
                       : `${user.subscription.credits?.freeRemaining ?? 10}/${user.subscription.credits?.freeTotal ?? 10} ANALYSES REMAINING`}
                 </div>
               </button>
-              <button
+              <IconButton
                 onClick={async () => {
                   await api.logout();
                   setUser(null);
                   setActiveNav((prev) => (prev === 'ADMIN_SECURITY' ? 'DASHBOARD' : prev));
                 }}
                 title="Sign out"
-                className="p-2 rounded-lg border tp-border tp-inset tp-muted hover:tp-text cursor-pointer"
+                aria-label="Sign out"
               >
                 <LogOut className="w-3.5 h-3.5" />
-              </button>
+              </IconButton>
             </div>
           ) : (
             <button
               onClick={() => setAuthModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-xs cursor-pointer"
+              className="tp-press h-8 inline-flex items-center gap-1.5 px-3 rounded-lg bg-gradient-to-r from-sky-500 to-emerald-500 hover:from-sky-400 hover:to-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer shadow-sm"
             >
               <UserCircle2 className="w-4 h-4" />
               Sign In
@@ -1461,44 +1720,52 @@ export function App() {
         />
 
         {/* Main Workspace Area */}
-        <main className="flex-1 min-w-0 p-3 sm:p-4 space-y-4">
-          {/* Active Symbol Context Header + Panel Collapse Toggles */}
-          <div className="rounded-xl border tp-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div>
+        <main className="flex-1 min-w-0 p-2.5 sm:p-3.5 space-y-3">
+          {/* Active Instrument Strip + Panel Controls */}
+          <div className="rounded-xl border tp-surface px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h1 className="text-base sm:text-lg font-bold font-mono tp-text">
+                  <h1 className="text-base sm:text-lg font-bold font-mono tp-text tracking-tight">
                     {selectedInstrument.symbol}
                   </h1>
-                  <span className="text-[11px] px-2 py-0.5 rounded border tp-border tp-inset font-mono tp-muted">
+                  <span className="text-[10px] px-2 py-0.5 rounded-md border tp-border tp-inset font-mono font-semibold text-sky-400">
                     {selectedInstrument.exchange}
                   </span>
                   <button
                     onClick={() => toggleWatchlist(selectedInstrument.symbol)}
-                    className={`p-1 rounded cursor-pointer ${
-                      watchlist.has(selectedInstrument.symbol) ? 'text-amber-500' : 'tp-dim'
+                    className={`tp-press p-1 rounded-md cursor-pointer ${
+                      watchlist.has(selectedInstrument.symbol)
+                        ? 'text-amber-400 bg-amber-500/10'
+                        : 'tp-dim hover:text-amber-400'
                     }`}
                     title="Star / Watchlist"
                   >
                     <Star className="w-4 h-4" />
                   </button>
                 </div>
-                <p className="text-xs tp-muted">{selectedInstrument.displayName}</p>
+                <p className="text-xs tp-muted truncate">{selectedInstrument.displayName}</p>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 sm:gap-6 font-mono">
+            <div className="flex flex-wrap items-center gap-4 sm:gap-5 font-mono">
               <div>
-                <div className="text-[10px] tp-dim uppercase">Last Price</div>
-                <div className="text-base sm:text-lg font-bold tp-text tabular-nums">
-                  {formatDisplayPrice(selectedQuote)}
-                </div>
+                <div className="text-[10px] tp-dim uppercase tracking-wider">Last Price</div>
+                <PriceDisplay
+                  price={selectedQuote?.price}
+                  formatted={formatDisplayPrice(selectedQuote)}
+                  className="text-base sm:text-lg font-bold tp-text"
+                />
               </div>
               <div>
-                <div className="text-[10px] tp-dim uppercase">24h Change</div>
+                <div className="text-[10px] tp-dim uppercase tracking-wider">24h Change</div>
                 <div
-                  className={`text-sm font-semibold tabular-nums ${
-                    (selectedQuote?.changePercent ?? 0) >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold tabular-nums ${
+                    selectedQuote?.changePercent === null || selectedQuote?.changePercent === undefined
+                      ? 'tp-dim tp-inset border tp-border'
+                      : selectedQuote.changePercent >= 0
+                        ? 'bg-emerald-500/12 text-emerald-400 border border-emerald-500/30'
+                        : 'bg-rose-500/12 text-rose-400 border border-rose-500/30'
                   }`}
                 >
                   {selectedQuote?.changePercent !== null &&
@@ -1508,7 +1775,7 @@ export function App() {
                 </div>
               </div>
               <div className="hidden md:block">
-                <div className="text-[10px] tp-dim uppercase">24h Range</div>
+                <div className="text-[10px] tp-dim uppercase tracking-wider">24h Range</div>
                 <div className="text-xs tp-muted tabular-nums">
                   {selectedQuote?.high24h !== null && selectedQuote?.high24h !== undefined
                     ? `${selectedQuote.high24h.toLocaleString()} / ${selectedQuote.low24h?.toLocaleString()}`
@@ -1518,43 +1785,37 @@ export function App() {
 
               {activeNav === 'DASHBOARD' && (
                 <div className="flex items-center gap-1.5 border-l tp-border pl-3">
-                  <button
+                  <IconButton
+                    active={showWatchlistPanel}
                     onClick={() => setShowWatchlistPanel((v) => !v)}
                     title="Toggle Watchlist Panel"
-                    className={`p-1.5 rounded border text-xs cursor-pointer ${
-                      showWatchlistPanel
-                        ? 'border-sky-500/40 text-sky-500 bg-sky-500/10'
-                        : 'tp-border tp-dim'
-                    }`}
+                    aria-label="Toggle Watchlist Panel"
                   >
                     {showWatchlistPanel ? (
                       <PanelLeftClose className="w-4 h-4" />
                     ) : (
                       <PanelLeftOpen className="w-4 h-4" />
                     )}
-                  </button>
-                  <button
+                  </IconButton>
+                  <IconButton
+                    active={showAiPanel}
                     onClick={() => setShowAiPanel((v) => !v)}
                     title="Toggle Right AI Panel"
-                    className={`p-1.5 rounded border text-xs cursor-pointer ${
-                      showAiPanel
-                        ? 'border-sky-500/40 text-sky-500 bg-sky-500/10'
-                        : 'tp-border tp-dim'
-                    }`}
+                    aria-label="Toggle Right AI Panel"
                   >
                     {showAiPanel ? (
                       <PanelRightClose className="w-4 h-4" />
                     ) : (
                       <PanelRightOpen className="w-4 h-4" />
                     )}
-                  </button>
+                  </IconButton>
                   <button
                     onClick={() => setShowNewsPanel((v) => !v)}
                     title="Toggle News Panel"
-                    className={`px-2 py-1.5 rounded border text-[11px] font-sans font-medium cursor-pointer ${
+                    className={`tp-press h-8 px-2.5 rounded-lg border text-[11px] font-sans font-medium cursor-pointer ${
                       showNewsPanel
-                        ? 'border-sky-500/40 text-sky-500 bg-sky-500/10'
-                        : 'tp-border tp-dim'
+                        ? 'border-sky-500/45 text-sky-400 bg-sky-500/12'
+                        : 'tp-border tp-inset tp-dim hover:tp-text'
                     }`}
                   >
                     News
@@ -1575,10 +1836,10 @@ export function App() {
                 watchlist={watchlist}
                 showInr={showInrForCrypto}
                 loading={quotesLoading}
-                onSelectSymbol={(sym) => selectSymbolAndOpenChart(sym)}
-                onToggleWatchlist={toggleWatchlist}
-                onToggleCurrency={() => setShowInrForCrypto((v) => !v)}
-                onRefreshQuotes={refreshQuotes}
+                onSelectSymbol={onSelectorSelectSymbol}
+                onToggleWatchlist={onSelectorToggleWatchlist}
+                onToggleCurrency={onSelectorToggleCurrency}
+                onRefreshQuotes={onSelectorRefreshQuotes}
               />
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -1713,70 +1974,70 @@ export function App() {
                     freshnessSeconds={freshnessSeconds}
                     timeframe={timeframe}
                     supportedTimeframes={supportedTimeframes}
-                    onTimeframeChange={(tf) => {
-                      setFocusTimestamp(null);
-                      setTimeframe(tf);
-                    }}
+                    onTimeframeChange={onChartTimeframeChange}
                     historicalRange={historicalRange}
-                    onHistoricalRangeChange={(r) => {
-                      setFocusTimestamp(null);
-                      setHistoricalRange(r);
-                    }}
+                    onHistoricalRangeChange={onChartHistoricalRangeChange}
                     loadingOlderHistory={loadingOlderHistory}
-                    onLoadOlderHistory={handleLoadOlderHistory}
+                    onLoadOlderHistory={onChartLoadOlderHistory}
                     indicatorConfigs={indicatorConfigs}
-                    onIndicatorConfigsChange={handleIndicatorConfigsChange}
+                    onIndicatorConfigsChange={onChartIndicatorConfigsChange}
                     indicatorPresets={indicatorPresets}
-                    onSaveIndicatorPreset={handleSaveIndicatorPreset}
-                    onLoadIndicatorPreset={handleLoadIndicatorPreset}
-                    onDeleteIndicatorPreset={handleDeleteIndicatorPreset}
+                    onSaveIndicatorPreset={onChartSaveIndicatorPreset}
+                    onLoadIndicatorPreset={onChartLoadIndicatorPreset}
+                    onDeleteIndicatorPreset={onChartDeleteIndicatorPreset}
                     drawings={drawings}
-                    onDrawingsChange={handleDrawingsChange}
+                    onDrawingsChange={onChartDrawingsChange}
                     layouts={layouts}
-                    onSaveLayout={handleSaveLayout}
-                    onLoadLayout={handleLoadLayout}
-                    onDeleteLayout={handleDeleteLayout}
-                    onResetLayout={handleResetLayout}
-                    onDefaultLayout={handleDefaultLayout}
+                    onSaveLayout={onChartSaveLayout}
+                    onLoadLayout={onChartLoadLayout}
+                    onDeleteLayout={onChartDeleteLayout}
+                    onResetLayout={onChartResetLayout}
+                    onDefaultLayout={onChartDefaultLayout}
                     sidebarOpen={sidebarOpen}
-                    onToggleSidebar={() => setSidebarOpen((v) => !v)}
+                    onToggleSidebar={onChartToggleSidebar}
                     loading={chartLoading}
                     fetchError={chartError}
-                    onRetry={() => loadSymbolDetails(selectedSymbol, timeframe, historicalRange)}
-                    onOpenLicensing={() => setActiveNav('SETTINGS')}
+                    onRetry={onChartRetry}
+                    onOpenLicensing={onChartOpenLicensing}
                     aiAnalysis={aiAnalysis}
                     aiDrawingsActive={aiDrawingsActive}
                     focusTimestamp={focusTimestamp}
-                    onHideAiDrawings={handleHideAiDrawings}
-                    onShowAiDrawings={handleShowAiDrawings}
-                    onRemoveAiAnalysis={handleRemoveAiDrawings}
+                    onHideAiDrawings={onChartHideAiDrawings}
+                    onShowAiDrawings={onChartShowAiDrawings}
+                    onRemoveAiAnalysis={onChartRemoveAiDrawings}
                     showAiLevels={showAiLevels}
-                    onToggleAiLevels={() => setShowAiLevels((v) => !v)}
+                    onToggleAiLevels={onChartToggleAiLevels}
                     showAiTp1={showAiTp1}
                     showAiTp2={showAiTp2}
                     showAiSl={showAiSl}
                     showAiBoxes={showAiBoxes}
-                    onToggleAiBoxes={() => setShowAiBoxes((v) => !v)}
+                    onToggleAiBoxes={onChartToggleAiBoxes}
                     instrument={selectedInstrument}
                   />
                 </section>
 
                 {/* Fixed / Sticky Right-Side AI Analysis & Order Book Panel */}
                 {showAiPanel && (
-                  <aside className="lg:col-span-4 lg:sticky lg:top-16 space-y-3">
-                    <div className="grid grid-cols-2 gap-1 rounded-xl border tp-surface p-1">
+                  <aside className="lg:col-span-4 lg:sticky lg:top-16 space-y-2.5 tp-animate-fade-up">
+                    <div className="grid grid-cols-2 gap-1 rounded-xl border tp-border tp-surface p-1">
                       <button
+                        type="button"
                         onClick={() => setRightTab('AI')}
-                        className={`py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                          rightTab === 'AI' ? 'bg-sky-500/15 text-sky-500' : 'tp-muted'
+                        className={`tp-press h-8 rounded-lg text-xs font-semibold cursor-pointer ${
+                          rightTab === 'AI'
+                            ? 'bg-sky-500/15 text-sky-400 border border-sky-500/35 shadow-xs'
+                            : 'tp-muted hover:tp-text border border-transparent'
                         }`}
                       >
                         AI Analysis
                       </button>
                       <button
+                        type="button"
                         onClick={() => setRightTab('BOOK')}
-                        className={`py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                          rightTab === 'BOOK' ? 'bg-sky-500/15 text-sky-500' : 'tp-muted'
+                        className={`tp-press h-8 rounded-lg text-xs font-semibold cursor-pointer ${
+                          rightTab === 'BOOK'
+                            ? 'bg-sky-500/15 text-sky-400 border border-sky-500/35 shadow-xs'
+                            : 'tp-muted hover:tp-text border border-transparent'
                         }`}
                       >
                         Depth & Specs
@@ -1898,6 +2159,12 @@ export function App() {
         onClose={() => setAuthModalOpen(false)}
         onSuccess={(u) => {
           setUser(u);
+          setAiError('');
+          setAiNeedsUpgrade(false);
+          if (u.role === 'admin') {
+            setPremiumModalOpen(false);
+            setActiveNav((prev) => (prev === 'SUBSCRIPTION' ? 'ADMIN_SECURITY' : prev));
+          }
           refreshUser();
           refreshQuotes();
         }}

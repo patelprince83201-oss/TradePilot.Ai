@@ -208,6 +208,8 @@ function recordAiAnalysisEvent(params: {
   }
 }
 
+const inFlightAnalyzeByKey = new Map<string, Promise<Awaited<ReturnType<typeof analyzeMarketData>>>>();
+
 marketsRouter.post(
   '/analyze/:symbol',
   authenticateUser,
@@ -226,18 +228,18 @@ marketsRouter.post(
     return;
   }
 
-  // Fetch up to the last 6 months of real OHLCV candles with fresh latest bar before reserving credits
+  // Fetch maximum reliable historical OHLCV window covering the most recent 6-10 months (300 days)
   const nowSec = Math.floor(Date.now() / 1000);
-  const sixMonthsStartSec = nowSec - 180 * 86400;
+  const tenMonthsStartSec = nowSec - 300 * 86400;
   const candles = await getCandlesForSymbol(
     inst.symbol,
     tfParsed.data as Timeframe,
-    20000,
+    50000,
     userId,
     {
-      startTimeSec: sixMonthsStartSec,
+      startTimeSec: tenMonthsStartSec,
       endTimeSec: nowSec,
-      rangePreset: '6M',
+      rangePreset: '1Y',
       forceFresh: true,
     }
   );
@@ -304,15 +306,27 @@ marketsRouter.post(
     );
 
     const userCreds = getUserProviderCredentials(userId);
-    const analysis = await analyzeMarketData({
-      instrument: inst,
-      timeframe: tfParsed.data as Timeframe,
-      primaryCandles: candles,
-      supportingCandlesList: supportingCandlesList.filter(
-        (c): c is NonNullable<typeof c> => c !== null
-      ),
-      geminiApiKey: userCreds.geminiApiKey,
-    });
+    const lastBar = candles.bars[candles.bars.length - 1];
+    const dedupeKey = `${inst.symbol}:${tfParsed.data}:${candles.bars.length}:${lastBar?.time ?? 0}:${lastBar?.close ?? 0}:${Boolean(userCreds.geminiApiKey)}`;
+    let analysisPromise = inFlightAnalyzeByKey.get(dedupeKey);
+    if (!analysisPromise) {
+      analysisPromise = analyzeMarketData({
+        instrument: inst,
+        timeframe: tfParsed.data as Timeframe,
+        primaryCandles: candles,
+        supportingCandlesList: supportingCandlesList.filter(
+          (c): c is NonNullable<typeof c> => c !== null
+        ),
+        geminiApiKey: userCreds.geminiApiKey,
+      });
+      inFlightAnalyzeByKey.set(dedupeKey, analysisPromise);
+      analysisPromise.finally(() => {
+        if (inFlightAnalyzeByKey.get(dedupeKey) === analysisPromise) {
+          inFlightAnalyzeByKey.delete(dedupeKey);
+        }
+      });
+    }
+    const analysis = await analysisPromise;
 
     let creditDeducted = false;
     if (!reservation.alreadyCompleted) {

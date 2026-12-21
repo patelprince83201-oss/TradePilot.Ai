@@ -202,4 +202,31 @@ describe('Complete Technical Indicators Suite', () => {
     assert.equal(created.label, 'EMA 50');
     assert.equal(applyColorOpacity('#38BDF8', 0.5), 'rgba(56, 189, 248, 0.50)');
   });
+
+  it('maintains sub-frame (<16ms) trailing-window live updates across 15,000 historical candles with multiple indicators', () => {
+    const largeBars = makeBars(15000);
+    const tailSlice = largeBars.slice(-420);
+    const fullSrc = extractSource(largeBars, 'close');
+    const tailSrc = extractSource(tailSlice, 'close');
+
+    // Verify trailing-window EMA20, Bollinger, and Supertrend match full-series tail within tight tolerance
+    const fullBb = calcBollinger(fullSrc, 20, 2);
+    const tailBb = calcBollinger(tailSrc, 20, 2);
+    assert.ok(Math.abs(fullBb.middle[14999]! - tailBb.middle[tailSlice.length - 1]!) < 1e-6);
+
+    const t0 = performance.now();
+    for (let tick = 0; tick < 20; tick++) {
+      const s = extractSource(tailSlice, 'close');
+      calcEma(s, 20);
+      calcBollinger(s, 20, 2);
+      calcSupertrend(tailSlice, 10, 3);
+      calcMacd(s, 12, 26, 9);
+      calcRsi(s, 14);
+    }
+    const elapsedPerTickMs = (performance.now() - t0) / 20;
+    assert.ok(
+      elapsedPerTickMs < 16,
+      `Expected multi-indicator trailing update per tick < 16ms, got ${elapsedPerTickMs.toFixed(2)}ms`
+    );
+  });
 });

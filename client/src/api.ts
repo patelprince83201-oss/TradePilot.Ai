@@ -74,43 +74,38 @@ export const api = {
     request<{
       ok: boolean;
       emailProvider?: 'smtp' | 'resend';
-      emailOtpPrimary: 'GMAIL_SMTP' | 'RESEND_HTTPS';
+      emailOtpPrimary: 'WEBSITE_PREVIEW' | 'GMAIL_SMTP' | 'RESEND_HTTPS';
       emailConfigured: boolean;
-      emailDomainVerified: boolean | null;
+      emailDomainVerified?: boolean | null;
       smsOtpEnabled: boolean;
-      smsProviderActive: 'msg91' | 'twilio' | 'none';
+      smsProviderActive: 'preview' | 'msg91' | 'twilio' | 'none';
+      websiteOtpPreviewEnabled?: boolean;
       demoLoginEnabled: boolean;
       demoOtpPreviewEnabled: boolean;
       otpExpirySeconds: number;
       resendCooldownSeconds: number;
     }>('/auth/capabilities'),
+  revealWebsitePreviewOtp: (challengeId: string) =>
+    request<{
+      ok: boolean;
+      otp: string;
+      expiresAt: string;
+      identifierMasked: string;
+      purpose: string;
+    }>('/auth/in-app-otp/reveal', {
+      method: 'POST',
+      body: JSON.stringify({ challengeId }),
+    }),
   me: () => request<{ user: UserProfile }>('/auth/me'),
   login: (email: string, password: string, rememberMe = true) =>
     request<{ user: UserProfile }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password, rememberMe }),
     }),
-  sendEmailLoginOtp: (email: string) =>
-    request<{
-      ok: boolean;
-      email: string;
-      expiresAt: string;
-      expiresInSeconds: number;
-      cooldownSeconds: number;
-      deliveryMode: string;
-      message: string;
-    }>('/auth/email/login/send-otp', {
-      method: 'POST',
-      body: JSON.stringify({ email }),
-    }),
-  verifyEmailLoginOtp: (email: string, otp: string, rememberMe = true) =>
-    request<{ ok: boolean; user: UserProfile }>('/auth/email/login/verify-otp', {
-      method: 'POST',
-      body: JSON.stringify({ email, otp, rememberMe }),
-    }),
   registerEmail: (payload: {
     name: string;
     email: string;
+    phone?: string;
     password: string;
     confirmPassword: string;
   }) =>
@@ -118,6 +113,9 @@ export const api = {
       ok: boolean;
       requiresVerification: boolean;
       email: string;
+      phone?: string;
+      previewMode?: boolean;
+      challengeId?: string;
       expiresAt: string;
       expiresInSeconds: number;
       cooldownSeconds: number;
@@ -135,6 +133,8 @@ export const api = {
   resendEmailOtp: (email: string) =>
     request<{
       ok: boolean;
+      previewMode?: boolean;
+      challengeId?: string;
       expiresAt: string;
       expiresInSeconds: number;
       cooldownSeconds: number;
@@ -167,6 +167,8 @@ export const api = {
     request<{
       ok: boolean;
       mobile: string;
+      previewMode?: boolean;
+      challengeId?: string;
       expiresAt: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
@@ -184,6 +186,8 @@ export const api = {
     request<{
       ok: boolean;
       mobile: string;
+      previewMode?: boolean;
+      challengeId?: string;
       expiresAt: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
@@ -223,6 +227,8 @@ export const api = {
   forgotSendOtp: (channel: 'email' | 'mobile', identifier: string, countryCode?: string) =>
     request<{
       ok: boolean;
+      previewMode?: boolean;
+      challengeId?: string;
       expiresAt?: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;

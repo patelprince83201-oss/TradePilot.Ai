@@ -548,7 +548,11 @@ export function SubscriptionsView({
                 </div>
               </div>
 
-              {isFree ? (
+              {user?.role === 'admin' ? (
+                <div className="w-full py-2.5 rounded-xl text-center text-xs font-semibold border border-emerald-500/35 bg-emerald-500/10 text-emerald-400">
+                  Included with ADMIN Unlimited Access
+                </div>
+              ) : isFree ? (
                 <div className="w-full py-2.5 rounded-xl text-center text-xs font-medium tp-inset tp-muted border tp-border">
                   {user
                     ? `${credits?.freeRemaining ?? 10} / ${credits?.freeTotal ?? 10} Lifetime Free Credits Left`

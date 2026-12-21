@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { db } from '../db.js';
 import { requireAuth, type AuthenticatedRequest } from '../security.js';
+import { hasCompletedRegistrationAuth } from '../services/ownerIdentity.js';
 import {
   computeRazorpayPaymentSignature,
   computeRazorpayWebhookSignature,
@@ -152,9 +153,14 @@ subscriptionsRouter.post('/create-order', requireAuth, async (req: Authenticated
   }
 
   const user = db
-    .prepare('SELECT role, email_verified, mobile_verified FROM users WHERE id = ?')
+    .prepare('SELECT role, email_verified, mobile_verified, authentication_methods FROM users WHERE id = ?')
     .get(req.user!.userId) as
-    | { role: string; email_verified: number; mobile_verified: number }
+    | {
+        role: string;
+        email_verified: number;
+        mobile_verified: number;
+        authentication_methods: string | null;
+      }
     | undefined;
   if (user?.role === 'admin') {
     res.status(400).json({
@@ -162,8 +168,8 @@ subscriptionsRouter.post('/create-order', requireAuth, async (req: Authenticated
     });
     return;
   }
-  if (!user || (!user.email_verified && !user.mobile_verified)) {
-    res.status(403).json({ error: 'Please verify your email or mobile account before subscribing.' });
+  if (!user || !hasCompletedRegistrationAuth(user)) {
+    res.status(403).json({ error: 'Please complete OTP verification before subscribing.' });
     return;
   }
 
@@ -250,6 +256,12 @@ subscriptionsRouter.post('/webhook/razorpay', (req: Request, res) => {
  * Exercises real HMAC signature verification & webhook state transitions honestly.
  */
 subscriptionsRouter.post('/sandbox/simulate-checkout', requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (req.user!.role === 'admin') {
+    res.status(400).json({
+      error: 'Administrator accounts have unlimited free access and do not require payment.',
+    });
+    return;
+  }
   if (isRazorpayLiveConfigured() || !config.razorpay.allowDevSandbox) {
     res.status(403).json({
       error: 'Sandbox payment simulator is disabled when Razorpay keys are live or in production.',

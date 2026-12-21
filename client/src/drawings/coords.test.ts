@@ -9,7 +9,7 @@ import {
 import { requiredPointsForTool, type ChartDrawing } from './types.ts';
 import { validateAiTradeGeometry } from './aiLevelsValidation.ts';
 import { resolveNonOverlappingLabelPositions } from './aiLabelsLayout.ts';
-import { resolveAiBoxSpanX } from './aiLevelsPrimitive.ts';
+import { resolveAiBoxSpanX, formatLevelPrice } from './aiLevelsPrimitive.ts';
 import {
   computeControlledZoomRange,
   computeInitialViewportRange,
@@ -352,6 +352,87 @@ describe('AI Trade Geometry & Risk/Reward Validation', () => {
       }
       const zoomOutCandlePx = width / (zoomOut.to - zoomOut.from);
       assert.ok(zoomOutCandlePx >= MIN_CANDLE_SPACING_PX - 0.1);
+    }
+  });
+
+  it('validates and formats AI TP1/TP2/SL levels and Risk/Reward boxes universally for BTC, ETH, SOL, sub-dollar crypto, and Indian stocks', () => {
+    const assetCases = [
+      {
+        symbol: 'BTCUSDT',
+        currency: 'USD',
+        tickSize: 0.5,
+        direction: 'SHORT' as const,
+        entry: 45650,
+        sl: 47115.1,
+        tp1: 42704.09,
+        tp2: 41316.52,
+        expectedTp1Prefix: '$42704.09',
+      },
+      {
+        symbol: 'ETHUSDT',
+        currency: 'USD',
+        tickSize: 0.05,
+        direction: 'LONG' as const,
+        entry: 1506.9,
+        sl: 1501.8,
+        tp1: 1517.2,
+        tp2: 1522.05,
+        expectedTp1Prefix: '$1517.20',
+      },
+      {
+        symbol: 'SOLUSDT',
+        currency: 'USD',
+        tickSize: 0.0001,
+        direction: 'SHORT' as const,
+        entry: 59.31,
+        sl: 60.84,
+        tp1: 56.22,
+        tp2: 54.77,
+        expectedTp1Prefix: '$56.2200',
+      },
+      {
+        symbol: '1000PEPEUSDT',
+        currency: 'USD',
+        tickSize: 1e-7,
+        direction: 'SHORT' as const,
+        entry: 0.004017,
+        sl: 0.00412,
+        tp1: 0.003809,
+        tp2: 0.003711,
+        expectedTp1Prefix: '$0.0038090',
+      },
+      {
+        symbol: 'RELIANCE.NSE',
+        currency: 'INR',
+        tickSize: 0.05,
+        direction: 'LONG' as const,
+        entry: 2920.5,
+        sl: 2890.0,
+        tp1: 2981.8,
+        tp2: 3010.8,
+        expectedTp1Prefix: '₹2981.80',
+      },
+    ];
+
+    for (const c of assetCases) {
+      const geom = validateAiTradeGeometry({
+        ...basePartial,
+        symbol: c.symbol,
+        signal: c.direction,
+        direction: c.direction,
+        entry: c.entry,
+        entryPrice: c.entry,
+        stopLoss: c.sl,
+        target1: c.tp1,
+        target2: c.tp2,
+      });
+      assert.equal(geom.valid, true, `${c.symbol} geometry should validate cleanly`);
+      if (geom.valid) {
+        assert.ok(geom.riskBox.topPrice > geom.riskBox.bottomPrice);
+        assert.ok(geom.rewardBox.topPrice > geom.rewardBox.bottomPrice);
+        assert.ok(geom.tp2ExtensionBox.topPrice > geom.tp2ExtensionBox.bottomPrice);
+      }
+      assert.equal(formatLevelPrice(c.tp1, c.currency, c.tickSize), c.expectedTp1Prefix);
     }
   });
 });

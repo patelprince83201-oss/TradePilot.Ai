@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { Resend } from 'resend';
-import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat, stripWrappingQuotes, } from '../config.js';
+import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat, isWebsiteOtpPreviewEnabled, stripWrappingQuotes, } from '../config.js';
 import { db } from '../db.js';
-import { hashOtp, sha256Hex, signSessionToken, signVerificationToken, verifyOtpHash, } from '../security.js';
-export const OTP_EXPIRY_SECONDS = 5 * 60; // 5 minutes
-export const OTP_RESEND_COOLDOWN_SECONDS = 45;
-export const OTP_MAX_ATTEMPTS = 5;
+import { decryptSecret, encryptSecret, hashOtp, sha256Hex, signSessionToken, signVerificationToken, verifyOtpHash, } from '../security.js';
+export const OTP_EXPIRY_SECONDS = config.authDelivery.otpExpirySeconds; // 5 minutes (300s)
+export const OTP_RESEND_COOLDOWN_SECONDS = config.authDelivery.otpResendCooldownSeconds; // 45s
+export const OTP_MAX_ATTEMPTS = config.authDelivery.otpMaxAttempts; // 5 attempts
 const SUPPORTED_COUNTRY_CODES = new Set([
     '+91',
     '+1',
@@ -95,7 +95,6 @@ export function validateSmtpSender(emailFrom, smtpUser) {
             error: 'EMAIL_FROM cannot use placeholder domains (.local or resend.dev) when using Gmail SMTP. Use your real Gmail address.',
         };
     }
-    // Gmail and standard consumer or custom email addresses are explicitly valid for SMTP
     return { valid: true, sender: candidate, address, domain };
 }
 export function validateResendSender(emailFrom, options) {
@@ -225,10 +224,17 @@ async function deliverEmailOtp(email, otp, purpose) {
         });
         return { deliveryMode: 'TEST_TRANSPORT' };
     }
-    // Primary SMTP path: NEVER silently fall back to Resend when SMTP is selected
+    // Primary Gmail SMTP path (never silently falls back to Resend)
     if (emailProvider === 'smtp') {
-        if (!smtpHost || !smtpUser || !smtpPass) {
-            throw new Error('Gmail SMTP email delivery is not configured on the server. Set EMAIL_PROVIDER=smtp, SMTP_HOST=smtp.gmail.com, SMTP_PORT=587, SMTP_USER, SMTP_PASS (Google App Password), and EMAIL_FROM.');
+        const missingVars = [];
+        if (!smtpHost)
+            missingVars.push('SMTP_HOST');
+        if (!smtpUser)
+            missingVars.push('SMTP_USER');
+        if (!smtpPass)
+            missingVars.push('SMTP_PASS (or SMTP_PASSWORD)');
+        if (missingVars.length > 0) {
+            throw new Error(`Gmail SMTP email delivery is not configured on the server. Missing required environment variable(s): ${missingVars.join(', ')}.`);
         }
         if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
             throw new Error('SMTP_PORT is invalid. Set SMTP_PORT=587 (or 465 for SSL).');
@@ -265,9 +271,9 @@ async function deliverEmailOtp(email, otp, purpose) {
             throw new Error(`Failed to send verification OTP email via Gmail SMTP: ${reason}`);
         }
     }
-    // Explicit Resend HTTPS path (only when EMAIL_PROVIDER=resend or configured without SMTP)
+    // Explicit Resend HTTPS path
     if (!resendApiKey || !isValidResendApiKeyFormat(resendApiKey)) {
-        throw new Error('Email OTP service (Resend) is not configured on the server. Set a valid RESEND_API_KEY (starting with re_) and verified EMAIL_FROM, or switch to Gmail SMTP with EMAIL_PROVIDER=smtp.');
+        throw new Error('Email OTP service (Resend) is not configured on the server. Set a valid RESEND_API_KEY (starting with re_) and verified EMAIL_FROM, or set EMAIL_PROVIDER=smtp for Gmail SMTP.');
     }
     const senderCheck = validateResendSender(emailFrom);
     if (!senderCheck.valid) {
@@ -288,7 +294,11 @@ async function deliverEmailOtp(email, otp, purpose) {
         return { deliveryMode: 'RESEND_HTTPS' };
     }
     catch (err) {
-        if (err instanceof Error && (err.message.startsWith('Email ') || err.message.startsWith('EMAIL_FROM') || err.message.startsWith('Resend ') || err.message.startsWith('Unable to deliver verification email'))) {
+        if (err instanceof Error &&
+            (err.message.startsWith('Email ') ||
+                err.message.startsWith('EMAIL_FROM') ||
+                err.message.startsWith('Resend ') ||
+                err.message.startsWith('Unable to deliver verification email'))) {
             throw err;
         }
         const reason = err instanceof Error ? err.message : 'HTTPS request failed';
@@ -424,26 +434,20 @@ export async function verifyEmailProviderOnStartup() {
                 status: 'domain_unverified',
                 domain: senderCheck.domain,
                 domainVerified: false,
-                detail: `Sender domain "${senderCheck.domain}" is not added in your Resend account. Add and verify it in Resend -> Domains so OTPs can reach registered user Gmail inboxes.`,
+                detail: `Sender domain "${senderCheck.domain}" is not added in your Resend account.`,
             };
             return cachedEmailStartupStatus;
         }
         const verified = String(matched.status || '').toLowerCase() === 'verified';
-        cachedEmailStartupStatus = verified
-            ? {
-                provider: 'resend',
-                status: 'verified',
-                domain: senderCheck.domain,
-                domainVerified: true,
-                detail: `Verified Resend domain "${senderCheck.domain}" ready over HTTPS (port 443).`,
-            }
-            : {
-                provider: 'resend',
-                status: 'domain_unverified',
-                domain: senderCheck.domain,
-                domainVerified: false,
-                detail: `Sender domain "${senderCheck.domain}" has Resend status "${matched.status || 'pending'}". Complete DNS verification in Resend before sending OTPs to arbitrary users.`,
-            };
+        cachedEmailStartupStatus = {
+            provider: 'resend',
+            status: verified ? 'verified' : 'domain_unverified',
+            domain: senderCheck.domain,
+            domainVerified: verified,
+            detail: verified
+                ? `Verified Resend domain "${senderCheck.domain}" ready over HTTPS.`
+                : `Sender domain "${senderCheck.domain}" has status "${matched.status || 'pending'}".`,
+        };
         return cachedEmailStartupStatus;
     }
     catch (err) {
@@ -485,7 +489,6 @@ function parseMsg91SmsJson(ok, status, payload, action) {
         throw new Error(`MSG91 ${action} returned an invalid response (HTTP ${status}).`);
     }
     const typeVal = typeof payload.type === 'string' ? payload.type.trim().toLowerCase() : '';
-    // Never assume HTTP 200 equals success — strictly check MSG91 response type
     if (!ok || typeVal !== 'success') {
         const errMsg = (typeof payload.message === 'string' && payload.message.trim()) ||
             `MSG91 ${action} failed (HTTP ${status}).`;
@@ -549,31 +552,65 @@ async function sendViaMsg91(mobile, otp) {
     parseMsg91SmsJson(res.ok, res.status, payload, 'SendOTP');
     return 'MSG91';
 }
-export async function verifyFirebasePhoneToken(idToken) {
-    const apiKey = config.authDelivery.firebaseWebApiKey;
-    if (!apiKey) {
-        throw new Error('Firebase Phone Auth API key (FIREBASE_API_KEY) is not configured.');
+export function sealInAppOtpCookie(payload) {
+    return encryptSecret(JSON.stringify(payload));
+}
+export function revealAuthorizedInAppOtp(params) {
+    if (!isWebsiteOtpPreviewEnabled()) {
+        throw new Error('Forbidden: website OTP preview mode is disabled in production.');
     }
-    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-        signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) {
-        throw new Error('Firebase phone verification token is invalid or expired.');
+    const token = (params.cookieToken || '').trim();
+    const challengeId = (params.challengeId || '').trim();
+    if (!token || !challengeId) {
+        throw new Error('Unauthorized: active OTP session cookie is required.');
     }
-    const data = (await res.json());
-    const user = data.users?.[0];
-    if (!user?.phoneNumber || !user?.localId) {
-        throw new Error('Firebase token does not contain a verified phone number.');
+    let parsed;
+    try {
+        parsed = JSON.parse(decryptSecret(token));
     }
-    return { phoneNumber: user.phoneNumber, uid: user.localId };
+    catch {
+        throw new Error('Unauthorized: invalid or tampered OTP preview session.');
+    }
+    if (!parsed ||
+        parsed.challengeId !== challengeId ||
+        typeof parsed.otp !== 'string' ||
+        !/^\d{6}$/.test(parsed.otp) ||
+        typeof parsed.exp !== 'number') {
+        throw new Error('Unauthorized: challenge mismatch for OTP preview session.');
+    }
+    if (parsed.exp <= Date.now()) {
+        throw new Error('OTP preview has expired. Please request a new OTP.');
+    }
+    const row = db
+        .prepare('SELECT id, channel, identifier, purpose, otp_hash, is_demo, attempts, expires_at, consumed_at FROM otp_challenges WHERE id = ?')
+        .get(challengeId);
+    if (!row || row.consumed_at) {
+        throw new Error('This OTP has already been used or invalidated. Request a new code.');
+    }
+    if (!row.is_demo) {
+        throw new Error('Forbidden: OTP preview is only available in development/testing preview mode.');
+    }
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+        throw new Error('OTP has expired. Please request a new verification code.');
+    }
+    if (row.attempts >= OTP_MAX_ATTEMPTS) {
+        throw new Error('Too many failed OTP attempts. Please request a new verification code.');
+    }
+    if (!verifyOtpHash(parsed.otp, parsed.identifier, parsed.purpose, row.otp_hash)) {
+        throw new Error('Unauthorized: OTP challenge integrity check failed.');
+    }
+    return {
+        otp: parsed.otp,
+        expiresAt: row.expires_at,
+        identifierMasked: maskIdentifier(row.channel, parsed.identifier),
+        purpose: parsed.purpose,
+    };
 }
 export function getAuthCapabilities() {
     const { smsEnabledEnv, smsProvider, msg91AuthKey, msg91TemplateId, twilioAccountSid, twilioAuthToken, twilioFromNumber, } = config.authDelivery;
     const { emailProvider, smtpHost, smtpPort, smtpUser, smtpPass, resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
     const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+    const websitePreview = isWebsiteOtpPreviewEnabled();
     const smtpReady = Boolean(smtpHost &&
         Number.isInteger(smtpPort) &&
         smtpPort > 0 &&
@@ -581,13 +618,17 @@ export function getAuthCapabilities() {
         smtpPass &&
         validateSmtpSender(emailFrom, smtpUser).valid);
     const resendReady = Boolean(isValidResendApiKeyFormat(resendApiKey) && validateResendSender(emailFrom).valid);
-    const emailConfigured = Boolean(otpTestTransport?.smtpSend ||
+    const emailConfigured = Boolean(websitePreview ||
+        otpTestTransport?.smtpSend ||
         otpTestTransport?.resendSend ||
         otpTestTransport?.sendEmail ||
         (emailProvider === 'smtp' ? smtpReady : resendReady));
     const explicitlyDisabled = smsEnabledEnv === 'false' || smsProvider === 'none' || smsProvider === 'disabled';
     let smsProviderActive = 'none';
-    if (!explicitlyDisabled) {
+    if (websitePreview) {
+        smsProviderActive = 'preview';
+    }
+    else if (!explicitlyDisabled) {
         const hasMsg91Sms = Boolean(otpTestTransport?.msg91SmsSend || (msg91AuthKey && msg91TemplateId));
         const hasTwilioSms = Boolean(twilioAccountSid && twilioAuthToken && twilioFromNumber);
         if (otpTestTransport?.msg91SmsSend) {
@@ -613,15 +654,22 @@ export function getAuthCapabilities() {
     }
     return {
         emailProvider,
-        emailOtpPrimary: emailProvider === 'smtp' ? 'GMAIL_SMTP' : 'RESEND_HTTPS',
+        emailOtpPrimary: websitePreview
+            ? 'WEBSITE_PREVIEW'
+            : emailProvider === 'smtp'
+                ? 'GMAIL_SMTP'
+                : 'RESEND_HTTPS',
         emailConfigured,
-        emailDomainVerified: cachedEmailStartupStatus
-            ? cachedEmailStartupStatus.domainVerified
-            : emailProvider === 'smtp' && smtpReady
-                ? true
-                : null,
+        emailDomainVerified: websitePreview
+            ? true
+            : cachedEmailStartupStatus
+                ? cachedEmailStartupStatus.domainVerified
+                : emailProvider === 'smtp' && smtpReady
+                    ? true
+                    : null,
         smsOtpEnabled: smsProviderActive !== 'none',
         smsProviderActive,
+        websiteOtpPreviewEnabled: websitePreview,
         demoLoginEnabled: !isProdRuntime && process.env.ALLOW_DEV_DEMO_LOGIN !== 'false',
         demoOtpPreviewEnabled: false,
         otpExpirySeconds: OTP_EXPIRY_SECONDS,
@@ -629,9 +677,9 @@ export function getAuthCapabilities() {
     };
 }
 async function deliverSmsOtp(mobile, otp, purpose) {
-    const { smsEnabledEnv, smsProvider, twilioAccountSid, twilioAuthToken, twilioFromNumber, } = config.authDelivery;
+    const { smsEnabledEnv, smsProvider, twilioAccountSid, twilioAuthToken, twilioFromNumber } = config.authDelivery;
     if (smsEnabledEnv === 'false' || smsProvider === 'none' || smsProvider === 'disabled') {
-        throw new Error('SMS OTP is disabled on this server. Please use Email OTP authentication.');
+        throw new Error('SMS OTP is disabled on this server. Please configure an SMS provider or use Gmail OTP.');
     }
     if (otpTestTransport?.msg91SmsSend) {
         return { deliveryMode: await sendViaMsg91(mobile, otp), isDemo: false };
@@ -647,13 +695,13 @@ async function deliverSmsOtp(mobile, otp, purpose) {
     if (smsProvider !== 'msg91' && twilioAccountSid && twilioAuthToken && twilioFromNumber) {
         return { deliveryMode: await sendViaTwilio(mobile, otp), isDemo: false };
     }
-    throw new Error('SMS OTP is optional and not configured on this server. Please use Email OTP authentication.');
+    throw new Error('SMS OTP provider is not configured on the server. Set MSG91_AUTH_KEY and MSG91_TEMPLATE_ID (or Twilio credentials).');
 }
 export async function issueOtpChallenge(params) {
     const normId = params.identifier.trim().toLowerCase();
     const masked = maskIdentifier(params.channel, normId);
     const now = Date.now();
-    // Check resend cooldown (45s) & hourly send limit (max 6 per hour)
+    // Check resend cooldown & hourly send limit (max 6 per hour)
     const oneHourAgoIso = new Date(now - 60 * 60 * 1000).toISOString();
     const recent = db
         .prepare('SELECT id, last_sent_at, resend_count FROM otp_challenges WHERE channel = ? AND identifier = ? AND purpose = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1')
@@ -682,19 +730,26 @@ export async function issueOtpChallenge(params) {
     const expirySeconds = params.channel === 'mobile' && config.authDelivery.msg91AuthKey && config.authDelivery.msg91TemplateId
         ? config.authDelivery.msg91OtpExpiry * 60
         : OTP_EXPIRY_SECONDS;
+    const challengeId = crypto.randomUUID();
     const otp = String(crypto.randomInt(100000, 1000000));
     const expiresAt = new Date(now + expirySeconds * 1000).toISOString();
     const nowIso = new Date(now).toISOString();
-    // Deliver first before persisting active challenge
-    const delivery = params.channel === 'email'
-        ? { ...(await deliverEmailOtp(normId, otp, params.purpose)), isDemo: false }
-        : await deliverSmsOtp(params.identifier.trim(), otp, params.purpose);
-    const isDemo = false;
+    const websitePreview = isWebsiteOtpPreviewEnabled() &&
+        !otpTestTransport?.smtpSend &&
+        !otpTestTransport?.resendSend &&
+        !otpTestTransport?.sendEmail &&
+        !otpTestTransport?.msg91SmsSend &&
+        !otpTestTransport?.sendSms;
+    const delivery = websitePreview
+        ? { deliveryMode: 'WEBSITE_PREVIEW', isDemo: true }
+        : params.channel === 'email'
+            ? { ...(await deliverEmailOtp(normId, otp, params.purpose)), isDemo: false }
+            : await deliverSmsOtp(params.identifier.trim(), otp, params.purpose);
     // Always store an HMAC-SHA256 hash of the backend-generated OTP; never store plaintext OTP
     const storedOtpHash = hashOtp(otp, normId, params.purpose);
     db.prepare(`INSERT INTO otp_challenges
      (id, channel, identifier, purpose, otp_hash, delivery_mode, is_demo, attempts, resend_count, last_sent_at, expires_at, consumed_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?)`).run(crypto.randomUUID(), params.channel, normId, params.purpose, storedOtpHash, delivery.deliveryMode, isDemo ? 1 : 0, (recent?.resend_count ?? 0) + 1, nowIso, expiresAt, nowIso);
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?)`).run(challengeId, params.channel, normId, params.purpose, storedOtpHash, delivery.deliveryMode, delivery.isDemo ? 1 : 0, (recent?.resend_count ?? 0) + 1, nowIso, expiresAt, nowIso);
     recordSecurityAudit({
         userId: params.userId,
         eventType: 'OTP_SENT',
@@ -704,12 +759,24 @@ export async function issueOtpChallenge(params) {
         success: true,
         detail: `Issued ${params.channel.toUpperCase()} OTP for ${params.purpose} via ${delivery.deliveryMode}`,
     });
+    const sealedInAppCookie = delivery.isDemo
+        ? sealInAppOtpCookie({
+            challengeId,
+            otp,
+            identifier: normId,
+            purpose: params.purpose,
+            exp: now + expirySeconds * 1000,
+        })
+        : undefined;
     return {
+        challengeId,
         expiresAt,
         expiresInSeconds: expirySeconds,
         cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
         deliveryMode: delivery.deliveryMode,
-        isDemo: false,
+        isDemo: delivery.isDemo,
+        previewMode: Boolean(sealedInAppCookie),
+        sealedInAppCookie,
     };
 }
 export async function retrySmsOtpChallenge(params) {
@@ -767,9 +834,7 @@ export function verifyOtpChallenge(params) {
         ipAddress: params.ipAddress,
         userAgent: params.userAgent,
         success: true,
-        detail: isDemo
-            ? `Verified development DEMO ${params.channel.toUpperCase()} OTP for ${params.purpose}`
-            : `Verified ${params.channel.toUpperCase()} OTP for ${params.purpose}`,
+        detail: `Verified ${params.channel.toUpperCase()} OTP for ${params.purpose}`,
     });
     const verificationToken = signVerificationToken({
         purpose: params.purpose,

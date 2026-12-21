@@ -34,6 +34,7 @@ import {
   detectCandlestickPatterns,
 } from './patternDetector.js';
 import {
+  clearHistoricalMatcherCache,
   computeSetupSimilarity,
   evaluateSubsequentOutcome,
   findSimilarHistoricalSetups,
@@ -1489,5 +1490,190 @@ describe('Historical Similar Setup Matching Engine', () => {
       assert.ok(shortRes.stopLoss > shortRes.entry && shortRes.target1 < shortRes.entry && shortRes.target2 < shortRes.target1);
       assert.ok((shortRes.riskRewardRatio ?? 0) >= 2.0, `R:R < 2 on ${tf} SHORT`);
     }
+  });
+
+  it('produces valid LONG and SHORT Entry/SL/TP1/TP2 (>=1:2 R:R) universally across BTC, ETH, SOL, sub-dollar crypto, and Indian stocks', async () => {
+    const tfs: Timeframe[] = ['1m', '5m', '15m', '1h', '4h'];
+    const cases: Array<{
+      instrument: ReturnType<typeof findInstrument>;
+      basePrice: number;
+      stepMove: number;
+      currency: 'USD' | 'INR';
+    }> = [
+      { instrument: findInstrument('BTCUSDT'), basePrice: 45000, stepMove: 85, currency: 'USD' },
+      { instrument: findInstrument('ETHUSDT'), basePrice: 1550, stepMove: 3.4, currency: 'USD' },
+      { instrument: findInstrument('SOLUSDT'), basePrice: 60, stepMove: 0.16, currency: 'USD' },
+      {
+        instrument: {
+          symbol: '1000PEPEUSDT',
+          displayName: 'Pepe / USD (Delta)',
+          market: 'CRYPTO',
+          exchange: 'DELTA',
+          baseAsset: '1000PEPE',
+          quoteCurrency: 'USD',
+          deltaSymbol: '1000PEPEUSD',
+          tickSize: 1e-7,
+        },
+        basePrice: 0.004017,
+        stepMove: 0.000012,
+        currency: 'USD',
+      },
+      { instrument: findInstrument('RELIANCE.NSE'), basePrice: 2920, stepMove: 5.5, currency: 'INR' },
+    ];
+
+    for (const c of cases) {
+      assert.ok(c.instrument, 'Expected test instrument to exist');
+      for (const tf of tfs) {
+        const step = timeframeToSeconds(tf);
+        const nowAligned = Math.floor(Date.now() / 1000 / step) * step;
+        const count = 120;
+        const startTs = nowAligned - (count - 1) * step;
+
+        for (const dir of ['LONG', 'SHORT'] as const) {
+          const bars: OhlcvBar[] = [];
+          let p = c.basePrice;
+          for (let i = 0; i < count; i++) {
+            const open = p;
+            const wave = dir === 'LONG' ? (i % 5 === 0 ? -c.stepMove * 1.15 : c.stepMove) : i % 5 === 0 ? c.stepMove * 1.15 : -c.stepMove;
+            const close = Number((open + wave).toFixed(8));
+            bars.push({
+              time: startTs + i * step,
+              open: Number(open.toFixed(8)),
+              high: Number((Math.max(open, close) + c.stepMove * 0.7).toFixed(8)),
+              low: Number((Math.min(open, close) - c.stepMove * 0.7).toFixed(8)),
+              close,
+              volume: 1000 + i * 25,
+            });
+            p = close;
+          }
+
+          const res = await analyzeMarketData({
+            instrument: c.instrument!,
+            timeframe: tf,
+            primaryCandles: {
+              symbol: c.instrument!.symbol,
+              timeframe: tf,
+              currency: c.currency,
+              tickSize: c.instrument!.tickSize,
+              bars,
+              status: 'LIVE',
+              source: 'Test Feed',
+              licenseScope: 'PUBLIC_DEV_NON_COMMERCIAL',
+              attribution: 'Test',
+              supportedTimeframes: tfs,
+              marketSession: { isOpen: true, label: 'Open' },
+              lastUpdated: new Date().toISOString(),
+            },
+          });
+
+          assert.equal(
+            res.signal,
+            dir,
+            `Expected ${dir} for ${c.instrument!.symbol} on ${tf}, got ${res.signal} (${res.dataQuality.warnings.join('; ')})`
+          );
+          assert.ok(res.entry !== null && res.stopLoss !== null && res.target1 !== null && res.target2 !== null);
+          if (dir === 'LONG') {
+            assert.ok(res.stopLoss! < res.entry! && res.target1! > res.entry! && res.target2! > res.target1!);
+          } else {
+            assert.ok(res.stopLoss! > res.entry! && res.target1! < res.entry! && res.target2! < res.target1!);
+          }
+          assert.ok((res.riskRewardRatio ?? 0) >= 2.0, `Expected >= 2.0 R:R for ${c.instrument!.symbol} ${tf} ${dir}`);
+        }
+      }
+    }
+  });
+
+  it('scans up to 10 months (300d), caches by (symbol, timeframe, version, snapshot), invalidates on change, and leaks zero future candles', () => {
+    clearHistoricalMatcherCache();
+    const bars: OhlcvBar[] = [];
+    const endTime = 1_760_000_000;
+    const totalBars = 1900; // ~316 days of 4h candles (>10 months)
+    let price = 1500;
+    for (let i = 0; i < totalBars; i++) {
+      const phase = i % 36;
+      const drift = phase < 18 ? 4.2 : -3.4;
+      const open = price;
+      const close = Math.max(100, open + drift + Math.cos(i * 0.4) * 1.8);
+      const high = Math.max(open, close) + 2.5;
+      const low = Math.min(open, close) - 2.5;
+      bars.push({
+        time: endTime - (totalBars - 1 - i) * 4 * 3600,
+        open,
+        high,
+        low,
+        close,
+        volume: 1500 + (i % 7) * 120,
+      });
+      price = close;
+    }
+
+    // 1. 10-month (300d) window scan & denominator honesty check
+    const firstRun = findSimilarHistoricalSetups({
+      bars,
+      symbol: 'ETHUSDT',
+      timeframe: '4h',
+      lookbackDays: 300,
+      similarityThreshold: 65,
+      evaluationHorizonBars: 24,
+      minimumSampleSize: 4,
+    });
+    assert.equal(firstRun.cacheHit, false);
+    assert.ok((firstRun.lookbackDaysScanned ?? 0) >= 295 && (firstRun.lookbackDaysScanned ?? 0) <= 305);
+    assert.equal(
+      firstRun.validClassifiedOutcomes,
+      firstRun.bullishCount + firstRun.bearishCount
+    );
+    assert.equal(
+      firstRun.inconclusiveCount,
+      firstRun.ambiguousCount + firstRun.unresolvedCount
+    );
+    assert.ok(firstRun.historicalCalculationNote?.includes('excluded from denominator'));
+
+    // 2. Identical snapshot + symbol + timeframe hits cache cleanly
+    const secondRun = findSimilarHistoricalSetups({
+      bars,
+      symbol: 'ETHUSDT',
+      timeframe: '4h',
+      lookbackDays: 300,
+      similarityThreshold: 65,
+      evaluationHorizonBars: 24,
+      minimumSampleSize: 4,
+    });
+    assert.equal(secondRun.cacheHit, true);
+
+    // 3. Different asset or strategy version or appended candle invalidates cache cleanly
+    const otherAssetRun = findSimilarHistoricalSetups({
+      bars,
+      symbol: 'SOLUSDT',
+      timeframe: '4h',
+      lookbackDays: 300,
+      similarityThreshold: 65,
+      evaluationHorizonBars: 24,
+      minimumSampleSize: 4,
+    });
+    assert.equal(otherAssetRun.cacheHit, false);
+
+    const strategyUpdatedRun = findSimilarHistoricalSetups({
+      bars,
+      symbol: 'ETHUSDT',
+      timeframe: '4h',
+      lookbackDays: 300,
+      strategyVersion: 'HIST_BACKTEST_V3',
+      similarityThreshold: 65,
+      evaluationHorizonBars: 24,
+      minimumSampleSize: 4,
+    });
+    assert.equal(strategyUpdatedRun.cacheHit, false);
+
+    // 4. Zero future-data leakage: changing bars AFTER index K+horizon does NOT change outcome evaluated at K
+    const k = 900;
+    const outcomeOriginal = evaluateSubsequentOutcome(bars, k, 5.0, 24);
+    const mutatedFutureBars = bars.map((b, idx) =>
+      idx > k + 26
+        ? { ...b, open: b.open * 3, high: b.high * 3, low: b.low * 3, close: b.close * 3 }
+        : b
+    );
+    const outcomeMutatedFuture = evaluateSubsequentOutcome(mutatedFutureBars, k, 5.0, 24);
+    assert.deepEqual(outcomeOriginal, outcomeMutatedFuture);
   });
 });

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { db } from '../db.js';
 import { requireAuth } from '../security.js';
+import { hasCompletedRegistrationAuth } from '../services/ownerIdentity.js';
 import { computeRazorpayPaymentSignature, computeRazorpayWebhookSignature, createSubscriptionOrder, getBillingGatewayStatus, isRazorpayLiveConfigured, processSignedRazorpayWebhook, verifyAndCaptureCheckout, } from '../services/razorpayService.js';
 import { ANNUAL_MONTHLY_EQUIVALENT_INR, ANNUAL_PRICE_INR, ANNUAL_SAVINGS_INR, FREE_LIFETIME_AI_CREDITS, getSubscriptionSnapshot, MONTHLY_PRICE_INR, SUBSCRIPTION_PLANS, } from '../services/subscriptions.js';
 export const subscriptionsRouter = Router();
@@ -110,7 +111,7 @@ subscriptionsRouter.post('/create-order', requireAuth, async (req, res) => {
         return;
     }
     const user = db
-        .prepare('SELECT role, email_verified, mobile_verified FROM users WHERE id = ?')
+        .prepare('SELECT role, email_verified, mobile_verified, authentication_methods FROM users WHERE id = ?')
         .get(req.user.userId);
     if (user?.role === 'admin') {
         res.status(400).json({
@@ -118,8 +119,8 @@ subscriptionsRouter.post('/create-order', requireAuth, async (req, res) => {
         });
         return;
     }
-    if (!user || (!user.email_verified && !user.mobile_verified)) {
-        res.status(403).json({ error: 'Please verify your email or mobile account before subscribing.' });
+    if (!user || !hasCompletedRegistrationAuth(user)) {
+        res.status(403).json({ error: 'Please complete OTP verification before subscribing.' });
         return;
     }
     try {
@@ -201,6 +202,12 @@ subscriptionsRouter.post('/webhook/razorpay', (req, res) => {
  * Exercises real HMAC signature verification & webhook state transitions honestly.
  */
 subscriptionsRouter.post('/sandbox/simulate-checkout', requireAuth, async (req, res) => {
+    if (req.user.role === 'admin') {
+        res.status(400).json({
+            error: 'Administrator accounts have unlimited free access and do not require payment.',
+        });
+        return;
+    }
     if (isRazorpayLiveConfigured() || !config.razorpay.allowDevSandbox) {
         res.status(403).json({
             error: 'Sandbox payment simulator is disabled when Razorpay keys are live or in production.',

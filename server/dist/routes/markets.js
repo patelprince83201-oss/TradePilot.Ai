@@ -148,6 +148,7 @@ function recordAiAnalysisEvent(params) {
         // Non-fatal telemetry write
     }
 }
+const inFlightAnalyzeByKey = new Map();
 marketsRouter.post('/analyze/:symbol', authenticateUser, checkAnalysisAccess, async (req, res) => {
     const userId = req.user.userId;
     await ensureDeltaCryptoCatalogLoaded().catch(() => { });
@@ -161,13 +162,13 @@ marketsRouter.post('/analyze/:symbol', authenticateUser, checkAnalysisAccess, as
         res.status(400).json({ error: 'Unsupported timeframe.' });
         return;
     }
-    // Fetch up to the last 6 months of real OHLCV candles with fresh latest bar before reserving credits
+    // Fetch maximum reliable historical OHLCV window covering the most recent 6-10 months (300 days)
     const nowSec = Math.floor(Date.now() / 1000);
-    const sixMonthsStartSec = nowSec - 180 * 86400;
-    const candles = await getCandlesForSymbol(inst.symbol, tfParsed.data, 20000, userId, {
-        startTimeSec: sixMonthsStartSec,
+    const tenMonthsStartSec = nowSec - 300 * 86400;
+    const candles = await getCandlesForSymbol(inst.symbol, tfParsed.data, 50000, userId, {
+        startTimeSec: tenMonthsStartSec,
         endTimeSec: nowSec,
-        rangePreset: '6M',
+        rangePreset: '1Y',
         forceFresh: true,
     });
     if (!candles || candles.status !== 'LIVE' || candles.bars.length < 30) {
@@ -225,13 +226,25 @@ marketsRouter.post('/analyze/:symbol', authenticateUser, checkAnalysisAccess, as
         const extraTfs = [lowerTf, higherTf].filter((t) => Boolean(t));
         const supportingCandlesList = await Promise.all(extraTfs.map((tf) => getCandlesForSymbol(inst.symbol, tf, 150, userId)));
         const userCreds = getUserProviderCredentials(userId);
-        const analysis = await analyzeMarketData({
-            instrument: inst,
-            timeframe: tfParsed.data,
-            primaryCandles: candles,
-            supportingCandlesList: supportingCandlesList.filter((c) => c !== null),
-            geminiApiKey: userCreds.geminiApiKey,
-        });
+        const lastBar = candles.bars[candles.bars.length - 1];
+        const dedupeKey = `${inst.symbol}:${tfParsed.data}:${candles.bars.length}:${lastBar?.time ?? 0}:${lastBar?.close ?? 0}:${Boolean(userCreds.geminiApiKey)}`;
+        let analysisPromise = inFlightAnalyzeByKey.get(dedupeKey);
+        if (!analysisPromise) {
+            analysisPromise = analyzeMarketData({
+                instrument: inst,
+                timeframe: tfParsed.data,
+                primaryCandles: candles,
+                supportingCandlesList: supportingCandlesList.filter((c) => c !== null),
+                geminiApiKey: userCreds.geminiApiKey,
+            });
+            inFlightAnalyzeByKey.set(dedupeKey, analysisPromise);
+            analysisPromise.finally(() => {
+                if (inFlightAnalyzeByKey.get(dedupeKey) === analysisPromise) {
+                    inFlightAnalyzeByKey.delete(dedupeKey);
+                }
+            });
+        }
+        const analysis = await analysisPromise;
         let creditDeducted = false;
         if (!reservation.alreadyCompleted) {
             if (!analysis.dataQuality.valid) {

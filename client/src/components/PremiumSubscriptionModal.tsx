@@ -81,7 +81,7 @@ export function PremiumSubscriptionModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!open || user?.role === 'admin') return null;
 
   const credits = user?.subscription.credits;
   const freeUsed = credits?.freeUsed ?? 0;

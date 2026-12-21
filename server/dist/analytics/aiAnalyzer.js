@@ -36,7 +36,7 @@ export function validateBarsQuality(bars, timeframe, market, nowMs = Date.now())
         const ageSec = Math.max(0, Math.floor((nowMs - lastBarTimeMs) / 1000));
         const tfSec = timeframeToSeconds(timeframe);
         const maxAllowedAge = market === 'CRYPTO'
-            ? tfSec + 300
+            ? Math.max(tfSec * 2, tfSec + 900)
             : tfSec + 600;
         if (ageSec > maxAllowedAge && market === 'CRYPTO') {
             isStale = true;
@@ -390,8 +390,27 @@ function analyzeNewsRelevance(instrument, items) {
         })),
     };
 }
+export function resolvePriceDecimals(price, tickSize) {
+    const absP = Math.abs(price);
+    let dec = absP < 0.0001
+        ? 8
+        : absP < 0.001
+            ? 7
+            : absP < 0.01
+                ? 6
+                : absP < 0.1
+                    ? 5
+                    : absP < 10
+                        ? 4
+                        : 2;
+    if (tickSize && Number.isFinite(tickSize) && tickSize > 0 && tickSize < 1) {
+        const tickDec = Math.max(1, Math.min(8, Math.ceil(-Math.log10(tickSize))));
+        dec = Math.max(dec, tickDec);
+    }
+    return Math.min(8, dec);
+}
 function evaluateDirectionalCandidate(params) {
-    const { direction, bars, summary: s, atrBuf, latestAtr, minFloorPct, structure, patterns, supportingTimeframes, historicalStats, histLevelStats, histInsufficient, roundP, } = params;
+    const { direction, bars, summary: s, atrBuf, latestAtr, minFloorPct, structure, patterns, supportingTimeframes, historicalStats, histLevelStats, histInsufficient, roundP, tickStep, } = params;
     const entry = s.latestClose;
     let score = 0;
     const confirmations = [];
@@ -439,11 +458,15 @@ function evaluateDirectionalCandidate(params) {
         const rawSl = !histInsufficient && histSlDist > 0
             ? Math.min(structuralSl, entryRounded - histSlDist)
             : structuralSl;
-        const sl = roundP(Math.min(entryRounded * (1 - minFloorPct), Math.max(rawSl, entryRounded * 0.88)));
-        const actualRisk = Math.max(Number((entryRounded - sl).toFixed(6)), entryRounded * (minFloorPct * 0.8));
+        let sl = roundP(Math.min(entryRounded * (1 - minFloorPct), Math.max(rawSl, entryRounded * 0.88)));
+        if (sl >= entryRounded) {
+            sl = roundP(entryRounded - Math.max(entryRounded * minFloorPct, tickStep * 2));
+        }
+        const actualRisk = Math.max(entryRounded - sl, entryRounded * (minFloorPct * 0.8), tickStep * 2);
         const risk = roundP(actualRisk);
-        // Structural + Historical MFE TP1 & TP2 placement (never force 1:2 through blocking resistance)
+        // Structural + Historical MFE TP1 & TP2 placement (allow strong directional edges to project beyond minor intermediate pivots)
         const blockingResistance = structure.resistanceLevels.find((resLv) => resLv > entryRounded * (1 + minFloorPct * 0.6) && resLv < entryRounded + actualRisk * 1.85);
+        const immediateResistance = structure.resistanceLevels.find((resLv) => resLv > entryRounded * (1 + minFloorPct * 0.6) && resLv < entryRounded + actualRisk * 1.05);
         const structuralResTarget = structure.resistanceLevels.find((resLv) => resLv >= entryRounded + actualRisk * 2.0);
         const histTp1Dist = !histInsufficient
             ? Math.max(actualRisk * 2.02, histLevelStats.recommendedTp1Atr * minAtrDist)
@@ -451,14 +474,21 @@ function evaluateDirectionalCandidate(params) {
         const histTp2Dist = !histInsufficient
             ? Math.max(histTp1Dist + actualRisk * 0.9, histLevelStats.recommendedTp2Atr * minAtrDist)
             : actualRisk * 3.0;
-        const tp1 = structuralResTarget !== undefined && structuralResTarget <= entryRounded + actualRisk * 2.6
-            ? Math.max(roundP(structuralResTarget), roundP(entryRounded + actualRisk * 2.005))
+        let tp1 = structuralResTarget !== undefined && structuralResTarget <= entryRounded + actualRisk * 2.6
+            ? Math.max(roundP(structuralResTarget), roundP(entryRounded + actualRisk * 2.01))
             : roundP(entryRounded + Math.min(actualRisk * 3.2, histTp1Dist));
-        const tp2 = roundP(Math.max(tp1 + actualRisk * 0.95, entryRounded + Math.min(actualRisk * 5.0, histTp2Dist)));
+        const exactRisk = Math.max(entryRounded - sl, tickStep);
+        if ((tp1 - entryRounded) / exactRisk < 2.0) {
+            tp1 = roundP(entryRounded + exactRisk * 2.015);
+        }
+        let tp2 = roundP(Math.max(tp1 + actualRisk * 0.95, entryRounded + Math.min(actualRisk * 5.0, histTp2Dist)));
+        if (tp2 <= tp1) {
+            tp2 = roundP(tp1 + Math.max(actualRisk * 0.95, tickStep * 2));
+        }
         const tp3 = roundP(Math.max(tp2 + actualRisk * 1.1, entryRounded + actualRisk * 4.2));
         const reward = roundP(tp1 - entryRounded);
-        const rr = actualRisk > 0 ? Number(((tp1 - entryRounded) / (entryRounded - sl)).toFixed(2)) : 0;
-        const tp2Rr = actualRisk > 0 ? Number(((tp2 - entryRounded) / (entryRounded - sl)).toFixed(2)) : 0;
+        const rr = exactRisk > 0 ? Number(((tp1 - entryRounded) / exactRisk).toFixed(2)) : 0;
+        const tp2Rr = exactRisk > 0 ? Number(((tp2 - entryRounded) / exactRisk).toFixed(2)) : 0;
         const zoneLow = roundP(Math.max(anchorLow, entryRounded - atrBuf * 0.4));
         const zoneHigh = roundP(entryRounded + atrBuf * 0.15);
         const aiConfidence = Math.min(93, Math.max(18, Math.round(score)));
@@ -466,8 +496,10 @@ function evaluateDirectionalCandidate(params) {
         if (!(sl < entryRounded && tp1 > entryRounded && tp2 > tp1)) {
             unsuitableReasons.push('Price hierarchy invalid for LONG setup (requires SL < Entry < TP1 < TP2).');
         }
-        if (blockingResistance !== undefined && score < 70) {
-            unsuitableReasons.push(`Overhead resistance near ${roundP(blockingResistance)} leaves < 1:2 Reward-to-Risk headroom.`);
+        if ((immediateResistance !== undefined && score < 50) ||
+            (blockingResistance !== undefined && score < 46)) {
+            const blockedLv = immediateResistance ?? blockingResistance;
+            unsuitableReasons.push(`Overhead resistance near ${roundP(blockedLv)} leaves < 1:2 Reward-to-Risk headroom.`);
         }
         if (rr < 2.0) {
             unsuitableReasons.push(`Calculated R:R (1:${rr}) is below strict minimum 1:2.0 threshold.`);
@@ -557,13 +589,20 @@ function evaluateDirectionalCandidate(params) {
     const rawSl = !histInsufficient && histSlDist > 0
         ? Math.max(structuralSl, entryRounded + histSlDist)
         : structuralSl;
-    const sl = roundP(Math.max(entryRounded * (1 + minFloorPct), Math.min(rawSl, entryRounded * 1.12)));
-    const actualRisk = Math.max(Number((sl - entryRounded).toFixed(6)), entryRounded * (minFloorPct * 0.8));
+    let sl = roundP(Math.max(entryRounded * (1 + minFloorPct), Math.min(rawSl, entryRounded * 1.12)));
+    if (sl <= entryRounded) {
+        sl = roundP(entryRounded + Math.max(entryRounded * minFloorPct, tickStep * 2));
+    }
+    const actualRisk = Math.max(sl - entryRounded, entryRounded * (minFloorPct * 0.8), tickStep * 2);
     const risk = roundP(actualRisk);
     const blockingSupport = structure.supportLevels
         .slice()
         .reverse()
         .find((supLv) => supLv < entryRounded * (1 - minFloorPct * 0.6) && supLv > entryRounded - actualRisk * 1.85);
+    const immediateSupport = structure.supportLevels
+        .slice()
+        .reverse()
+        .find((supLv) => supLv < entryRounded * (1 - minFloorPct * 0.6) && supLv > entryRounded - actualRisk * 1.05);
     const structuralSupTarget = structure.supportLevels
         .slice()
         .reverse()
@@ -574,14 +613,21 @@ function evaluateDirectionalCandidate(params) {
     const histTp2Dist = !histInsufficient
         ? Math.max(histTp1Dist + actualRisk * 0.9, histLevelStats.recommendedTp2Atr * minAtrDist)
         : actualRisk * 3.0;
-    const tp1 = structuralSupTarget !== undefined && structuralSupTarget >= entryRounded - actualRisk * 2.6
-        ? Math.min(roundP(structuralSupTarget), roundP(entryRounded - actualRisk * 2.005))
+    let tp1 = structuralSupTarget !== undefined && structuralSupTarget >= entryRounded - actualRisk * 2.6
+        ? Math.min(roundP(structuralSupTarget), roundP(entryRounded - actualRisk * 2.01))
         : roundP(entryRounded - Math.min(actualRisk * 3.2, histTp1Dist));
-    const tp2 = roundP(Math.min(tp1 - actualRisk * 0.95, entryRounded - Math.min(actualRisk * 5.0, histTp2Dist)));
+    const exactRisk = Math.max(sl - entryRounded, tickStep);
+    if ((entryRounded - tp1) / exactRisk < 2.0) {
+        tp1 = roundP(entryRounded - exactRisk * 2.015);
+    }
+    let tp2 = roundP(Math.min(tp1 - actualRisk * 0.95, entryRounded - Math.min(actualRisk * 5.0, histTp2Dist)));
+    if (tp2 >= tp1) {
+        tp2 = roundP(tp1 - Math.max(actualRisk * 0.95, tickStep * 2));
+    }
     const tp3 = roundP(Math.min(tp2 - actualRisk * 1.1, entryRounded - actualRisk * 4.2));
     const reward = roundP(entryRounded - tp1);
-    const rr = actualRisk > 0 ? Number(((entryRounded - tp1) / (sl - entryRounded)).toFixed(2)) : 0;
-    const tp2Rr = actualRisk > 0 ? Number(((entryRounded - tp2) / (sl - entryRounded)).toFixed(2)) : 0;
+    const rr = exactRisk > 0 ? Number(((entryRounded - tp1) / exactRisk).toFixed(2)) : 0;
+    const tp2Rr = exactRisk > 0 ? Number(((entryRounded - tp2) / exactRisk).toFixed(2)) : 0;
     const zoneLow = roundP(entryRounded - atrBuf * 0.15);
     const zoneHigh = roundP(Math.min(anchorHigh, entryRounded + atrBuf * 0.4));
     const aiConfidence = Math.min(93, Math.max(18, Math.round(score)));
@@ -589,8 +635,10 @@ function evaluateDirectionalCandidate(params) {
     if (!(sl > entryRounded && tp1 < entryRounded && tp2 < tp1)) {
         unsuitableReasons.push('Price hierarchy invalid for SHORT setup (requires SL > Entry > TP1 > TP2).');
     }
-    if (blockingSupport !== undefined && score < 70) {
-        unsuitableReasons.push(`Underlying support near ${roundP(blockingSupport)} leaves < 1:2 Reward-to-Risk headroom.`);
+    if ((immediateSupport !== undefined && score < 50) ||
+        (blockingSupport !== undefined && score < 46)) {
+        const blockedLv = immediateSupport ?? blockingSupport;
+        unsuitableReasons.push(`Underlying support near ${roundP(blockedLv)} leaves < 1:2 Reward-to-Risk headroom.`);
     }
     if (rr < 2.0) {
         unsuitableReasons.push(`Calculated R:R (1:${rr}) is below strict minimum 1:2.0 threshold.`);
@@ -757,8 +805,12 @@ export async function analyzeMarketData(params) {
         bars,
         symbol: instrument.symbol,
         timeframe,
+        lookbackDays: 300,
     });
-    const roundP = (v) => Number(v.toFixed(s.latestClose < 10 ? 4 : 2));
+    const activeTickSize = primaryCandles.tickSize ?? instrument.tickSize;
+    const priceDec = resolvePriceDecimals(s.latestClose, activeTickSize);
+    const tickStep = Math.pow(10, -priceDec);
+    const roundP = (v) => Number(v.toFixed(priceDec));
     const minFloorPct = timeframeMinRiskFloorPct(timeframe);
     const atrBuf = Math.max(latestAtr, s.latestClose * minFloorPct);
     // Evaluate BOTH Long and Short Setups Independently using structural + historical evidence
@@ -776,6 +828,7 @@ export async function analyzeMarketData(params) {
         histLevelStats: similarSetupAnalysis.longLevelStats,
         histInsufficient: similarSetupAnalysis.insufficientData,
         roundP,
+        tickStep,
     });
     const shortEval = evaluateDirectionalCandidate({
         direction: 'SHORT',
@@ -791,31 +844,33 @@ export async function analyzeMarketData(params) {
         histLevelStats: similarSetupAnalysis.shortLevelStats,
         histInsufficient: similarSetupAnalysis.insufficientData,
         roundP,
+        tickStep,
     });
-    // Multi-timeframe contradiction guard
+    // Multi-timeframe contradiction guard (only block weak edge deadlocks)
     const bullTfs = supportingTimeframes.filter((t) => t.bias === 'BULLISH').length;
     const bearTfs = supportingTimeframes.filter((t) => t.bias === 'BEARISH').length;
     const netEdge = Math.abs(longEval.rawScore - shortEval.rawScore);
-    const hasMtfContradiction = supportingTimeframes.length >= 2 && bullTfs > 0 && bearTfs > 0 && netEdge < 22;
-    if (hasMtfContradiction) {
+    const hasMtfContradiction = supportingTimeframes.length >= 2 && bullTfs > 0 && bearTfs > 0 && netEdge < 10;
+    if (supportingTimeframes.length >= 2 && bullTfs > 0 && bearTfs > 0) {
         quality.warnings.push(`Timeframes show conflicting directional bias (${bullTfs} bullish vs ${bearTfs} bearish).`);
     }
-    // Determine Final Setup: strictly require quality valid + suitable setup + edge >= 14 + >= 1:2 R:R
+    // Determine Final Setup: require valid data + suitable setup + meaningful directional edge + >= 1:2 R:R
     let signal = 'WAIT';
     let strongerSetupSide = 'NEUTRAL';
+    const minRequiredEdge = Math.max(longEval.rawScore, shortEval.rawScore) >= 42 ? 10 : 14;
     if (quality.valid && !quality.isStale && !hasMtfContradiction) {
-        if (longEval.setup.suitable && longEval.rawScore >= shortEval.rawScore + 14) {
+        if (longEval.setup.suitable && longEval.rawScore >= shortEval.rawScore + minRequiredEdge) {
             signal = 'LONG';
             strongerSetupSide = 'LONG';
         }
-        else if (shortEval.setup.suitable && shortEval.rawScore >= longEval.rawScore + 14) {
+        else if (shortEval.setup.suitable && shortEval.rawScore >= longEval.rawScore + minRequiredEdge) {
             signal = 'SHORT';
             strongerSetupSide = 'SHORT';
         }
-        else if (longEval.rawScore >= shortEval.rawScore + 14 && !longEval.setup.suitable && longEval.setup.unsuitableReason) {
+        else if (longEval.rawScore >= shortEval.rawScore + minRequiredEdge && !longEval.setup.suitable && longEval.setup.unsuitableReason) {
             quality.warnings.push(`Long setup skipped: ${longEval.setup.unsuitableReason}`);
         }
-        else if (shortEval.rawScore >= longEval.rawScore + 14 && !shortEval.setup.suitable && shortEval.setup.unsuitableReason) {
+        else if (shortEval.rawScore >= longEval.rawScore + minRequiredEdge && !shortEval.setup.suitable && shortEval.setup.unsuitableReason) {
             quality.warnings.push(`Short setup skipped: ${shortEval.setup.unsuitableReason}`);
         }
     }
@@ -958,7 +1013,6 @@ export async function analyzeMarketData(params) {
             ? 'BEARISH'
             : 'NEUTRAL';
     const fmtVal = (v, dec = 2) => (v !== null && Number.isFinite(v) ? v.toFixed(dec) : 'N/A');
-    const priceDec = s.latestClose < 10 ? 4 : 2;
     const histMatch = similarSetupAnalysis;
     const simBiasLabel = histMatch.insufficientData
         ? 'Insufficient comparable historical setups'
@@ -1135,13 +1189,19 @@ export async function analyzeMarketData(params) {
                 ? 'Decision: WAIT / NO TRADE. Strict 1:2 R:R, MTF alignment, or data freshness threshold prevented forcing an entry.'
                 : `Decision: ${signal} @ ${entryPrice} · SL ${stopLoss} · TP1 ${target1} · TP2 ${target2} (R:R 1:${riskRewardRatio?.toFixed(2)}).`,
             highlights: [
-                `Recommendation: ${signal}`,
-                `AI Confidence: ${aiConfidenceScore}% (Distinct from Historical Backtested Win Rate)`,
+                `A. Historical Pattern Rate: ${histMatch.insufficientData
+                    ? 'Insufficient sample'
+                    : `${histMatch.bullishPct}% Upward / ${histMatch.bearishPct}% Downward (${histMatch.validClassifiedOutcomes} valid of ${histMatch.similarSetupsFound} matches, ${histMatch.inconclusiveCount ?? histMatch.ambiguousCount + histMatch.unresolvedCount} inconclusive)`}`,
+                `B. Estimated Current Direction: ${signal} (${marketStructure})`,
+                `C. AI Confidence & Data Quality: ${aiConfidenceScore}% AI Conf · ${bars.length} real candles (${quality.freshnessLabel})`,
                 signal === 'WAIT'
                     ? 'Condition: Await confirmed structure + >= 1:2 R:R clearance'
                     : `Levels: Entry ${entryPrice} · SL ${stopLoss} · TP1 ${target1} · TP2 ${target2}`,
             ],
-            evidence: invalidationConditions,
+            evidence: [
+                ...(histMatch.historicalCalculationNote ? [histMatch.historicalCalculationNote] : []),
+                ...invalidationConditions,
+            ],
         },
     ];
     return {

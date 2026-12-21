@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createChart,
   ColorType,
@@ -154,7 +154,8 @@ function renderCrosshairHud(
     el.textContent = '';
     return;
   }
-  const d = bar.close < 10 ? 4 : 2;
+  const absC = Math.abs(bar.close);
+  const d = absC < 0.0001 ? 8 : absC < 0.001 ? 7 : absC < 0.01 ? 6 : absC < 0.1 ? 5 : absC < 10 ? 4 : 2;
   const chgPct = bar.open > 0 ? ((bar.close - bar.open) / bar.open) * 100 : 0;
   const sign = chgPct >= 0 ? '+' : '';
   const volStr =
@@ -163,7 +164,7 @@ function renderCrosshairHud(
   el.style.color = chgPct >= 0 ? '#10B981' : '#EF4444';
 }
 
-export function TradingChart({
+export const TradingChart = memo(function TradingChart({
   symbol,
   candles,
   liveBarUpdate,
@@ -218,13 +219,14 @@ export function TradingChart({
   const chartCanvasWrapRef = useRef<HTMLDivElement | null>(null);
   const crosshairHudRef = useRef<HTMLDivElement | null>(null);
   const rightLabelsRailRef = useRef<HTMLDivElement | null>(null);
+  const lastUpdatedSpanRef = useRef<HTMLSpanElement | null>(null);
 
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const overlaySeriesMapRef = useRef<Map<string, Array<ISeriesApi<'Line'>>>>(new Map());
   const overlaySigMapRef = useRef<Map<string, string>>(new Map());
-  const lastOverlayBarsVersionRef = useRef<number>(-1);
+  const lastOverlayDatasetVersionRef = useRef<number>(-1);
   const primitiveRef = useRef<DrawingsSeriesPrimitive | null>(null);
   const vpPrimitiveRef = useRef<VolumeProfilePrimitive | null>(null);
   const aiPrimitiveRef = useRef<AiLevelsPrimitive | null>(null);
@@ -235,7 +237,16 @@ export function TradingChart({
     sl: IPriceLine | null;
   }>({ entry: null, tp1: null, tp2: null, sl: null });
   const lastAiScaleKeyRef = useRef<string>('');
+  const lastRightLabelsSigRef = useRef<string>('');
   const barsRef = useRef<OhlcvBar[]>([]);
+  const barByTimeRef = useRef<Map<number, OhlcvBar>>(new Map());
+  const hasRealVolumeRef = useRef<boolean>(false);
+  const interactingUntilRef = useRef<number>(0);
+  const liveOverlayRafRef = useRef<number | null>(null);
+  const lastVpComputeMsRef = useRef<number>(0);
+  const transientDrawingsRef = useRef<ChartDrawing[] | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
   const loadedDatasetKeyRef = useRef<string>('');
   const loadedSeriesIdentityRef = useRef<string>('');
   const olderLoadTriggeredRef = useRef<number>(0);
@@ -246,9 +257,12 @@ export function TradingChart({
   hasMoreHistoryRef.current = Boolean(candles?.historicalCoverage?.hasMoreHistory);
   const loadingOlderRef = useRef(false);
   loadingOlderRef.current = loadingOlderHistory;
+  const indicatorConfigsRef = useRef(indicatorConfigs);
+  indicatorConfigsRef.current = indicatorConfigs;
 
-  // Incrementing counter for live bar updates to trigger pane/overlay recalculations cleanly
-  const [barsVersion, setBarsVersion] = useState(0);
+  // Dataset sequence counter (increments ONLY on full/historical candle dataset loads, never on live ticks)
+  const [datasetVersion, setDatasetVersion] = useState(0);
+  const [liveTickBar, setLiveTickBar] = useState<OhlcvBar | null>(null);
 
   // Indicators Manager modal state
   const [indicatorsModalOpen, setIndicatorsModalOpen] = useState(false);
@@ -287,7 +301,6 @@ export function TradingChart({
   const [browserFullscreen, setBrowserFullscreen] = useState(false);
   const wasBrowserFsRef = useRef(false);
   const activeFullscreen = inAppFullscreen || browserFullscreen;
-  const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string>('');
 
   // Clear undo/redo and transient tool selection when switching active symbol
   useEffect(() => {
@@ -328,41 +341,67 @@ export function TradingChart({
     onDrawingsChange(next);
   };
 
+  const keydownStateRef = useRef({
+    textModal,
+    indicatorsModalOpen,
+    activeFullscreen,
+    activeTool,
+    selectedId,
+    drawings,
+    commitDrawings,
+    handleUndo,
+    handleRedo,
+    exitFullscreen,
+  });
+  keydownStateRef.current = {
+    textModal,
+    indicatorsModalOpen,
+    activeFullscreen,
+    activeTool,
+    selectedId,
+    drawings,
+    commitDrawings,
+    handleUndo,
+    handleRedo,
+    exitFullscreen,
+  };
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (textModal || indicatorsModalOpen) return;
+      const st = keydownStateRef.current;
+      if (st.textModal || st.indicatorsModalOpen) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
+        if (e.shiftKey) st.handleRedo();
+        else st.handleUndo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
-        handleRedo();
+        st.handleRedo();
       } else if (e.key === 'Escape') {
         if (draftRef.current) {
           draftRef.current = null;
           setDraftDrawing(null);
           setActiveTool('select');
-        } else if (activeFullscreen) {
+        } else if (st.activeFullscreen) {
           setSelectedId(null);
           setActiveTool('select');
-          void exitFullscreen();
-        } else if (activeTool !== 'select' || selectedId) {
+          void st.exitFullscreen();
+        } else if (st.activeTool !== 'select' || st.selectedId) {
           setActiveTool('select');
           setSelectedId(null);
         }
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
-        const target = drawings.find((d) => d.id === selectedId);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && st.selectedId) {
+        const target = st.drawings.find((d) => d.id === st.selectedId);
         if (target && !target.locked && document.activeElement?.tagName !== 'INPUT') {
           e.preventDefault();
-          commitDrawings(drawings.filter((d) => d.id !== selectedId));
+          st.commitDrawings(st.drawings.filter((d) => d.id !== st.selectedId));
           setSelectedId(null);
         }
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   useEffect(() => {
     const onFs = () => {
@@ -408,7 +447,7 @@ export function TradingChart({
   }
 
   const isChartReady = Boolean(
-    !fetchError && candles && candles.status === 'LIVE' && candles.bars.length > 0
+    !fetchError && candles && candles.symbol === symbol && candles.status === 'LIVE' && candles.bars.length > 0
   );
 
   // 1. Create / Recreate Main Chart ONLY on theme or live readiness change
@@ -470,6 +509,11 @@ export function TradingChart({
     aiPrimitive.setOnRightLabelsUpdate((labels) => {
       const rail = rightLabelsRailRef.current;
       if (!rail) return;
+      const sig = labels
+        .map((item) => `${item.id}:${Math.round(item.lineY)}:${item.displayY}:${item.priceText}`)
+        .join('|');
+      if (lastRightLabelsSigRef.current === sig) return;
+      lastRightLabelsSigRef.current = sig;
       rail.replaceChildren();
       for (const item of labels) {
         const tick = document.createElement('div');
@@ -525,7 +569,8 @@ export function TradingChart({
     primitiveRef.current = drawingsPrimitive;
     overlaySeriesMapRef.current.clear();
     overlaySigMapRef.current.clear();
-    lastOverlayBarsVersionRef.current = -1;
+    lastOverlayDatasetVersionRef.current = -1;
+    lastRightLabelsSigRef.current = '';
 
     if (barsRef.current.length > 0) {
       candleSeries.setData(
@@ -544,20 +589,23 @@ export function TradingChart({
       }
     }
 
+    let resizeRafId: number | null = null;
     const ro = new ResizeObserver(() => {
-      if (container && chartRef.current) {
-        chartRef.current.applyOptions({
-          width: container.clientWidth,
-          height: container.clientHeight || 420,
-        });
-        aiPrimitiveRef.current?.requestRedraw();
-      }
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        if (container && chartRef.current) {
+          chartRef.current.applyOptions({
+            width: container.clientWidth,
+            height: container.clientHeight || 420,
+          });
+        }
+      });
     });
     ro.observe(container);
 
     // Lazy-load older historical bars only when user pans/zooms near the left edge
     const onVisibleLogicalChange = (range: { from: number; to: number } | null) => {
-      aiPrimitiveRef.current?.requestRedraw();
       if (isApplyingDatasetRef.current) return;
       if (!range || !hasMoreHistoryRef.current || loadingOlderRef.current) return;
       const total = barsRef.current.length;
@@ -574,7 +622,7 @@ export function TradingChart({
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(onVisibleLogicalChange);
 
-    // Zero-rerender crosshair OHLCV HUD updater
+    // Zero-rerender O(1) crosshair OHLCV HUD updater
     const onCrosshairMove = (param: {
       time?: unknown;
       seriesData: Map<unknown, unknown>;
@@ -583,7 +631,7 @@ export function TradingChart({
         | { open: number; high: number; low: number; close: number }
         | undefined;
       if (barData && typeof barData.close === 'number') {
-        const matched = typeof param.time === 'number' ? barsRef.current.find((b) => b.time === param.time) : undefined;
+        const matched = typeof param.time === 'number' ? barByTimeRef.current.get(param.time) : undefined;
         renderCrosshairHud(crosshairHudRef.current, { ...barData, volume: matched?.volume });
       } else {
         const lastBar = barsRef.current[barsRef.current.length - 1] ?? null;
@@ -636,6 +684,7 @@ export function TradingChart({
       if (normDelta === 0) return;
 
       evt.preventDefault();
+      interactingUntilRef.current = performance.now() + 140;
       const rect = container.getBoundingClientRect();
       if (rect.width > 0) {
         lastCursorRatio = (evt.clientX - rect.left) / rect.width;
@@ -656,6 +705,19 @@ export function TradingChart({
     return () => {
       container.removeEventListener('wheel', onContainerWheel);
       if (wheelRafId !== null) cancelAnimationFrame(wheelRafId);
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+      if (liveOverlayRafRef.current !== null) {
+        cancelAnimationFrame(liveOverlayRafRef.current);
+        liveOverlayRafRef.current = null;
+      }
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
       chart.unsubscribeCrosshairMove(onCrosshairMove as Parameters<typeof chart.subscribeCrosshairMove>[0]);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalChange);
       ro.disconnect();
@@ -670,13 +732,15 @@ export function TradingChart({
       primitiveRef.current = null;
       overlaySeriesMapRef.current.clear();
       overlaySigMapRef.current.clear();
-      lastOverlayBarsVersionRef.current = -1;
+      lastOverlayDatasetVersionRef.current = -1;
+      lastRightLabelsSigRef.current = '';
+      lastAiScaleKeyRef.current = '';
     };
   }, [isChartReady, chartBg, chartText, chartGrid, chartBorder]);
 
   // 2. Load Historical Dataset (preserves viewport offset smoothly when older candles prepend)
   useEffect(() => {
-    if (!candles || candles.status !== 'LIVE' || candles.bars.length === 0) return;
+    if (!candles || candles.symbol !== symbol || candles.status !== 'LIVE' || candles.bars.length === 0) return;
     if (!candleSeriesRef.current || !chartRef.current) return;
 
     const prevBars = barsRef.current;
@@ -702,11 +766,37 @@ export function TradingChart({
     const addedCount = isPrependOlder ? candles.bars.length - prevBars.length : 0;
 
     const datasetKey = `${seriesIdentity}:${candles.bars[0].time}:${candles.bars.length}`;
-    barsRef.current = candles.bars.map((b) => ({ ...b }));
+    barsRef.current = [...candles.bars];
+    const barMap = new Map<number, OhlcvBar>();
+    let hasVol = false;
+    const seriesPoints: Array<{
+      time: UTCTimestamp;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+    }> = new Array(candles.bars.length);
+    for (let i = 0; i < candles.bars.length; i++) {
+      const b = candles.bars[i];
+      barMap.set(b.time, b);
+      if (!hasVol && b.volume > 0) hasVol = true;
+      seriesPoints[i] = {
+        time: b.time as UTCTimestamp,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+      };
+    }
+    barByTimeRef.current = barMap;
+    hasRealVolumeRef.current = hasVol;
+
     if (barsRef.current.length > 0) {
       renderCrosshairHud(crosshairHudRef.current, barsRef.current[barsRef.current.length - 1]);
     }
-    setLastUpdatedLabel(new Date(candles.lastUpdated).toLocaleTimeString());
+    if (lastUpdatedSpanRef.current) {
+      lastUpdatedSpanRef.current.textContent = new Date(candles.lastUpdated).toLocaleTimeString();
+    }
 
     const tick = candles.tickSize;
     if (tick && tick > 0 && tick < 1) {
@@ -721,15 +811,7 @@ export function TradingChart({
     }
 
     isApplyingDatasetRef.current = true;
-    candleSeriesRef.current.setData(
-      candles.bars.map((b) => ({
-        time: b.time as UTCTimestamp,
-        open: b.open,
-        high: b.high,
-        low: b.low,
-        close: b.close,
-      }))
-    );
+    candleSeriesRef.current.setData(seriesPoints);
 
     const containerWidth = mainRef.current?.clientWidth || 800;
     const initialViewport = computeInitialViewportRange(candles.bars.length, containerWidth);
@@ -766,10 +848,10 @@ export function TradingChart({
     } else {
       isApplyingDatasetRef.current = false;
     }
-    setBarsVersion((v) => v + 1);
+    setDatasetVersion((v) => v + 1);
   }, [candles, isChartReady]);
 
-  // 3. Apply Live WebSocket Candle Updates Incrementally (Preserves Zoom, Scroll & Drawings)
+  // 3. Apply Live WebSocket Candle Updates Incrementally (Zero React Re-renders for Overlay/Volume Ticks)
   useEffect(() => {
     if (!liveBarUpdate) return;
     if (liveBarUpdate.symbol !== symbol || liveBarUpdate.timeframe !== timeframe) return;
@@ -782,13 +864,16 @@ export function TradingChart({
 
     const last = prevBars[prevBars.length - 1];
     if (bar.time < last.time) {
-      // Ignore stale tick older than currently loaded series tail (e.g. during timeframe switch)
       return;
     }
     if (bar.time === last.time) {
       prevBars[prevBars.length - 1] = bar;
     } else {
       prevBars.push(bar);
+    }
+    barByTimeRef.current.set(bar.time, bar);
+    if (!hasRealVolumeRef.current && bar.volume > 0) {
+      hasRealVolumeRef.current = true;
     }
 
     candleSeriesRef.current.update({
@@ -798,11 +883,177 @@ export function TradingChart({
       low: bar.low,
       close: bar.close,
     });
-    setLastUpdatedLabel(new Date(liveBarUpdate.lastUpdated).toLocaleTimeString());
-    setBarsVersion((v) => v + 1);
-  }, [liveBarUpdate]);
 
-  // 4. Compute & Render Overlay Indicators Incrementally by ID + Volume + Volume Profile
+    if (lastUpdatedSpanRef.current) {
+      lastUpdatedSpanRef.current.textContent = new Date(liveBarUpdate.lastUpdated).toLocaleTimeString();
+    }
+
+    const activeConfigs = indicatorConfigsRef.current;
+    if (activeConfigs.some((c) => c.visible && c.placement === 'PANE')) {
+      setLiveTickBar(bar);
+    }
+
+    const scheduleTailUpdate = () => {
+      if (liveOverlayRafRef.current !== null) return;
+      liveOverlayRafRef.current = requestAnimationFrame(() => {
+        liveOverlayRafRef.current = null;
+        if (!chartRef.current || barsRef.current.length === 0) return;
+
+        // Yield by one animation frame if user is actively scrolling/zooming/dragging
+        if (performance.now() < interactingUntilRef.current) {
+          scheduleTailUpdate();
+          return;
+        }
+
+        const bars = barsRef.current;
+        const latestBar = bars[bars.length - 1];
+        const latestTs = latestBar.time as UTCTimestamp;
+        const cfgs = indicatorConfigsRef.current;
+
+        // 1) Incremental O(1) Volume bar update
+        const volCfg = cfgs.find((c) => c.kind === 'VOLUME' && c.placement === 'OVERLAY');
+        if (volumeSeriesRef.current && volCfg?.visible && hasRealVolumeRef.current) {
+          const volAlpha = Math.max(0.15, Math.min(0.85, (volCfg.opacity ?? 1) * 0.45));
+          const color = applyColorOpacity(
+            latestBar.close >= latestBar.open ? volCfg.color : volCfg.secondaryColor || '#EF4444',
+            volAlpha
+          );
+          volumeSeriesRef.current.update({
+            time: latestTs,
+            value: latestBar.volume,
+            color,
+          });
+        }
+
+        // 2) Throttled Volume Profile update (at most once every 2.5s on live ticks)
+        const vpCfg = cfgs.find((c) => c.kind === 'VOLUME_PROFILE' && c.visible);
+        if (vpCfg && vpPrimitiveRef.current && hasRealVolumeRef.current) {
+          const nowPerf = performance.now();
+          if (nowPerf - lastVpComputeMsRef.current >= 2500) {
+            lastVpComputeMsRef.current = nowPerf;
+            const vp = calcVolumeProfile(bars, vpCfg.params.bins ?? 24);
+            vpPrimitiveRef.current.setState({
+              visible: true,
+              available: vp.available,
+              buckets: vp.buckets,
+              pocPrice: vp.pocPrice,
+              color: applyColorOpacity(vpCfg.color, vpCfg.opacity ?? 1),
+              pocColor: applyColorOpacity(vpCfg.secondaryColor || '#F59E0B', vpCfg.opacity ?? 1),
+            });
+          }
+        }
+
+        // 3) O(1) trailing-window incremental .update() on existing overlay line series
+        const tailSlice = bars.length > 420 ? bars.slice(-420) : bars;
+        const tLast = tailSlice.length - 1;
+
+        for (const cfg of cfgs) {
+          if (
+            !cfg.visible ||
+            cfg.placement !== 'OVERLAY' ||
+            cfg.kind === 'VOLUME' ||
+            cfg.kind === 'VOLUME_PROFILE'
+          ) {
+            continue;
+          }
+          const seriesList = overlaySeriesMapRef.current.get(cfg.id);
+          if (!seriesList || seriesList.length === 0) continue;
+
+          const op = cfg.opacity ?? 1;
+          const src = extractSource(tailSlice, cfg.source || 'close');
+
+          if (cfg.kind === 'EMA' || cfg.kind === 'DEMA' || cfg.kind === 'SMA' || cfg.kind === 'WMA') {
+            const period = cfg.params.period ?? (cfg.kind === 'SMA' ? 50 : 20);
+            const vals =
+              cfg.kind === 'EMA'
+                ? calcEma(src, period)
+                : cfg.kind === 'DEMA'
+                  ? calcDema(src, period)
+                  : cfg.kind === 'WMA'
+                    ? calcWma(src, period)
+                    : calcSma(src, period);
+            const v = vals[tLast];
+            if (v !== null) seriesList[0].update({ time: latestTs, value: v });
+          } else if (cfg.kind === 'VWAP') {
+            // Binary search current UTC day start so VWAP only scans today's session bars
+            const dayStartSec = Math.floor(latestBar.time / 86400) * 86400;
+            let lo = 0;
+            let hi = bars.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (bars[mid].time < dayStartSec) lo = mid + 1;
+              else hi = mid;
+            }
+            const daySlice = lo < bars.length ? bars.slice(lo) : [latestBar];
+            const vwap = calcVwap(daySlice);
+            const v = vwap.values[vwap.values.length - 1];
+            if (vwap.available && v !== null) seriesList[0].update({ time: latestTs, value: v });
+          } else if (cfg.kind === 'SUPERTREND') {
+            const st = calcSupertrend(tailSlice, cfg.params.period ?? 10, cfg.params.multiplier ?? 3);
+            const v = st.supertrend[tLast];
+            if (v !== null) {
+              const bullCol = applyColorOpacity(cfg.color, op);
+              const bearCol = applyColorOpacity(cfg.secondaryColor || '#EF4444', op);
+              seriesList[0].update({
+                time: latestTs,
+                value: v,
+                color: st.direction[tLast] === 1 ? bullCol : bearCol,
+              } as Parameters<ISeriesApi<'Line'>['update']>[0]);
+            }
+          } else if (cfg.kind === 'PARABOLIC_SAR') {
+            const psar = calcParabolicSar(tailSlice, cfg.params.step ?? 0.02, cfg.params.maxStep ?? 0.2);
+            const v = psar.sar[tLast];
+            if (v !== null) {
+              const bullCol = applyColorOpacity(cfg.color, op);
+              const bearCol = applyColorOpacity(cfg.secondaryColor || '#38BDF8', op);
+              seriesList[0].update({
+                time: latestTs,
+                value: v,
+                color: psar.trend[tLast] === 1 ? bullCol : bearCol,
+              } as Parameters<ISeriesApi<'Line'>['update']>[0]);
+            }
+          } else if (cfg.kind === 'ICHIMOKU') {
+            const ichi = calcIchimoku(
+              tailSlice,
+              cfg.params.tenkan ?? 9,
+              cfg.params.kijun ?? 26,
+              cfg.params.senkouB ?? 52
+            );
+            if (ichi.tenkan[tLast] !== null) seriesList[0]?.update({ time: latestTs, value: ichi.tenkan[tLast]! });
+            if (ichi.kijun[tLast] !== null) seriesList[1]?.update({ time: latestTs, value: ichi.kijun[tLast]! });
+            if (cfg.fillVisible !== false) {
+              if (ichi.senkouA[tLast] !== null) seriesList[2]?.update({ time: latestTs, value: ichi.senkouA[tLast]! });
+              if (ichi.senkouB[tLast] !== null) seriesList[3]?.update({ time: latestTs, value: ichi.senkouB[tLast]! });
+            }
+          } else if (cfg.kind === 'BOLLINGER') {
+            const bb = calcBollinger(src, cfg.params.period ?? 20, cfg.params.stdDev ?? 2);
+            if (bb.upper[tLast] !== null) seriesList[0]?.update({ time: latestTs, value: bb.upper[tLast]! });
+            if (bb.middle[tLast] !== null) seriesList[1]?.update({ time: latestTs, value: bb.middle[tLast]! });
+            if (bb.lower[tLast] !== null) seriesList[2]?.update({ time: latestTs, value: bb.lower[tLast]! });
+          } else if (cfg.kind === 'KELTNER') {
+            const kc = calcKeltner(
+              tailSlice,
+              cfg.params.emaPeriod ?? 20,
+              cfg.params.atrPeriod ?? 10,
+              cfg.params.multiplier ?? 2
+            );
+            if (kc.upper[tLast] !== null) seriesList[0]?.update({ time: latestTs, value: kc.upper[tLast]! });
+            if (kc.middle[tLast] !== null) seriesList[1]?.update({ time: latestTs, value: kc.middle[tLast]! });
+            if (kc.lower[tLast] !== null) seriesList[2]?.update({ time: latestTs, value: kc.lower[tLast]! });
+          } else if (cfg.kind === 'DONCHIAN') {
+            const dc = calcDonchian(tailSlice, cfg.params.period ?? 20);
+            if (dc.upper[tLast] !== null) seriesList[0]?.update({ time: latestTs, value: dc.upper[tLast]! });
+            if (dc.middle[tLast] !== null) seriesList[1]?.update({ time: latestTs, value: dc.middle[tLast]! });
+            if (dc.lower[tLast] !== null) seriesList[2]?.update({ time: latestTs, value: dc.lower[tLast]! });
+          }
+        }
+      });
+    };
+
+    scheduleTailUpdate();
+  }, [liveBarUpdate, symbol, timeframe]);
+
+  // 4. Compute & Render Overlay Indicators Incrementally by ID + Volume + Volume Profile (Dataset/Config changes ONLY)
   useEffect(() => {
     const chart = chartRef.current;
     const volSeries = volumeSeriesRef.current;
@@ -818,7 +1069,7 @@ export function TradingChart({
       return;
     }
 
-    const hasRealVolume = bars.some((b) => b.volume > 0);
+    const hasRealVolume = hasRealVolumeRef.current;
     const volCfg = indicatorConfigs.find((c) => c.kind === 'VOLUME' && c.placement === 'OVERLAY');
     if (volSeries) {
       if (volCfg && volCfg.visible && hasRealVolume) {
@@ -842,6 +1093,7 @@ export function TradingChart({
     if (vpPrimitiveRef.current) {
       if (vpCfg && vpCfg.visible && hasRealVolume) {
         const vp = calcVolumeProfile(bars, vpCfg.params.bins ?? 24);
+        lastVpComputeMsRef.current = performance.now();
         vpPrimitiveRef.current.setState({
           visible: true,
           available: vp.available,
@@ -862,8 +1114,8 @@ export function TradingChart({
       }
     }
 
-    const barsChanged = lastOverlayBarsVersionRef.current !== barsVersion;
-    lastOverlayBarsVersionRef.current = barsVersion;
+    const datasetChanged = lastOverlayDatasetVersionRef.current !== datasetVersion;
+    lastOverlayDatasetVersionRef.current = datasetVersion;
 
     const activeOverlays = indicatorConfigs.filter(
       (cfg) =>
@@ -904,7 +1156,7 @@ export function TradingChart({
         label: cfg.label,
       });
 
-      if (!barsChanged && overlaySigMapRef.current.get(cfg.id) === sig) {
+      if (!datasetChanged && overlaySigMapRef.current.get(cfg.id) === sig) {
         continue;
       }
 
@@ -1155,7 +1407,7 @@ export function TradingChart({
       overlaySeriesMapRef.current.set(cfg.id, created);
       overlaySigMapRef.current.set(cfg.id, sig);
     }
-  }, [indicatorConfigs, barsVersion, isChartReady, chartBg]);
+  }, [indicatorConfigs, datasetVersion, isChartReady, chartBg]);
 
   // 5. Push Drawings State & AI Levels Overlay to Primitives
   useEffect(() => {
@@ -1167,10 +1419,11 @@ export function TradingChart({
       bars: barsRef.current,
       timeframe,
     });
-  }, [drawings, draftDrawing, selectedId, hideAllDrawings, timeframe, isChartReady, barsVersion]);
+  }, [drawings, draftDrawing, selectedId, hideAllDrawings, timeframe, isChartReady, datasetVersion]);
 
   useEffect(() => {
     const activeAi = aiDrawingsActive && aiAnalysis && aiAnalysis.symbol === symbol ? aiAnalysis : null;
+    lastRightLabelsSigRef.current = '';
     aiPrimitiveRef.current?.setState({
       visible: showAiLevels || showAiBoxes,
       showLevels: showAiLevels,
@@ -1179,6 +1432,7 @@ export function TradingChart({
       showSl: showAiSl,
       showBoxes: showAiBoxes,
       currency: candles?.currency || 'USD',
+      tickSize: candles?.tickSize ?? instrument?.tickSize,
       analysis: activeAi,
       bars: barsRef.current,
       timeframe,
@@ -1253,10 +1507,10 @@ export function TradingChart({
     }
 
     if (activeAi && (showAiLevels || showAiBoxes) && chartRef.current) {
-      const key = `${activeAi.symbol}:${activeAi.generatedAt}:${timeframe}:${barsRef.current.length > 0 ? barsRef.current[0].time : 0}:${showAiLevels}:${showAiTp1}:${showAiTp2}:${showAiSl}:${showAiBoxes}`;
+      const key = `${activeAi.symbol}:${activeAi.generatedAt}:${timeframe}:${barsRef.current.length}:${barsRef.current.length > 0 ? barsRef.current[0].time : 0}:${showAiLevels}:${showAiTp1}:${showAiTp2}:${showAiSl}:${showAiBoxes}`;
       if (lastAiScaleKeyRef.current !== key) {
         lastAiScaleKeyRef.current = key;
-        // Enable vertical price autoscale cleanly so Entry/TP1/TP2/SL fit inside viewport on every timeframe
+        // Enable vertical price autoscale cleanly so Entry/TP1/TP2/SL fit inside viewport on every asset & timeframe
         chartRef.current.priceScale('right').applyOptions({ autoScale: true });
       }
       requestAnimationFrame(() => {
@@ -1280,8 +1534,10 @@ export function TradingChart({
     timeframe,
     focusTimestamp,
     isChartReady,
-    barsVersion,
+    datasetVersion,
     candles?.currency,
+    candles?.tickSize,
+    instrument?.tickSize,
   ]);
 
   useEffect(() => {
@@ -1294,7 +1550,7 @@ export function TradingChart({
         to: Math.min(bars.length + 6, matchIdx + 36),
       });
     }
-  }, [focusTimestamp, barsVersion, isChartReady]);
+  }, [focusTimestamp, datasetVersion, isChartReady]);
 
   // Interactive Mouse Events for Drawing Tools
   function getLocalMouseCoords(e: React.MouseEvent<HTMLDivElement>) {
@@ -1441,6 +1697,7 @@ export function TradingChart({
       const ds = dragStateRef.current;
       const dTime = pt.time - ds.startPoint.time;
       const dPrice = pt.price - ds.startPoint.price;
+      interactingUntilRef.current = performance.now() + 100;
 
       const updated = drawings.map((d) => {
         if (d.id !== ds.drawingId) return d;
@@ -1456,7 +1713,21 @@ export function TradingChart({
         }));
         return { ...d, points: nextPts };
       });
-      onDrawingsChange(updated);
+      transientDrawingsRef.current = updated;
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          if (!transientDrawingsRef.current || !primitiveRef.current) return;
+          primitiveRef.current.setState({
+            drawings: transientDrawingsRef.current,
+            draft: draftRef.current,
+            selectedId,
+            hideAll: hideAllDrawings,
+            bars: barsRef.current,
+            timeframe,
+          });
+        });
+      }
       return;
     }
 
@@ -1466,7 +1737,20 @@ export function TradingChart({
         points: [...draftRef.current.points, pt],
       };
       draftRef.current = nextDraft;
-      setDraftDrawing(nextDraft);
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          if (!draftRef.current || !primitiveRef.current) return;
+          primitiveRef.current.setState({
+            drawings,
+            draft: draftRef.current,
+            selectedId,
+            hideAll: hideAllDrawings,
+            bars: barsRef.current,
+            timeframe,
+          });
+        });
+      }
       return;
     }
 
@@ -1475,24 +1759,47 @@ export function TradingChart({
       pts[pts.length - 1] = pt;
       const nextDraft = { ...draftRef.current, points: pts };
       draftRef.current = nextDraft;
-      setDraftDrawing(nextDraft);
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          if (!draftRef.current || !primitiveRef.current) return;
+          primitiveRef.current.setState({
+            drawings,
+            draft: draftRef.current,
+            selectedId,
+            hideAll: hideAllDrawings,
+            bars: barsRef.current,
+            timeframe,
+          });
+        });
+      }
       return;
     }
 
-    // Show pointer cursor when hovering an interactive chart drawing in select mode
+    // Coalesce hover hit-testing in rAF and skip cleanly when no drawings exist
     const wrap = chartCanvasWrapRef.current;
     if (wrap && activeTool === 'select') {
       if (!hideAllDrawings && drawings.length > 0) {
-        const hit = hitTestDrawings(
-          { x: coords.x, y: coords.y },
-          drawings,
-          (p) => pointToPixel(p, chart, series, barsRef.current, tfSec),
-          coords.width,
-          coords.height
-        );
-        wrap.style.cursor = hit ? 'pointer' : '';
-        wrap.classList.toggle('tp-drawing-hover', Boolean(hit));
-      } else {
+        if (hoverRafRef.current === null) {
+          const { x, y, width, height } = coords;
+          hoverRafRef.current = requestAnimationFrame(() => {
+            hoverRafRef.current = null;
+            const c = chartRef.current;
+            const s = candleSeriesRef.current;
+            const w = chartCanvasWrapRef.current;
+            if (!c || !s || !w) return;
+            const hit = hitTestDrawings(
+              { x, y },
+              drawings,
+              (p) => pointToPixel(p, c, s, barsRef.current, tfSec),
+              width,
+              height
+            );
+            w.style.cursor = hit ? 'pointer' : '';
+            w.classList.toggle('tp-drawing-hover', Boolean(hit));
+          });
+        }
+      } else if (wrap.style.cursor) {
         wrap.style.cursor = '';
         wrap.classList.remove('tp-drawing-hover');
       }
@@ -1501,16 +1808,22 @@ export function TradingChart({
 
   function handleMouseUp() {
     const chart = chartRef.current;
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
     if (dragStateRef.current) {
       const snap = dragStateRef.current.snapshotBeforeDrag;
+      const finalDrawings = transientDrawingsRef.current || drawings;
       dragStateRef.current = null;
+      transientDrawingsRef.current = null;
       chart?.applyOptions({
         handleScroll: { ...CHART_SCROLL_OPTIONS },
         handleScale: { ...CHART_SCALE_OPTIONS },
       });
       setUndoStack((prev) => [...prev.slice(-39), snap]);
       setRedoStack([]);
-      onDrawingsChange([...drawings]);
+      onDrawingsChange(finalDrawings);
     }
     if (brushActiveRef.current) {
       brushActiveRef.current = false;
@@ -1604,9 +1917,12 @@ export function TradingChart({
   }
 
   const isUnavailable = !loading && !fetchError && candles && candles.status !== 'LIVE';
-  const activePanes = indicatorConfigs.filter((c) => c.visible && c.placement === 'PANE');
+  const activePanes = useMemo(
+    () => indicatorConfigs.filter((c) => c.visible && c.placement === 'PANE'),
+    [indicatorConfigs]
+  );
   const currentBars = barsRef.current.length > 0 ? barsRef.current : candles?.bars || [];
-  const hasRealVolume = currentBars.some((b) => b.volume > 0);
+  const hasRealVolume = useMemo(() => currentBars.some((b) => b.volume > 0), [currentBars]);
 
   return (
     <div
@@ -1719,19 +2035,19 @@ export function TradingChart({
         />
       )}
 
-      {/* Loading Skeleton State (replaces blank flash while fetching OHLCV candles) */}
+      {/* Loading Skeleton State (smooth shimmer while fetching OHLCV candles) */}
       {loading && !isChartReady && (
-        <div className="h-[480px] p-6 flex flex-col justify-between tp-bg">
+        <div className="h-[520px] xl:h-[570px] p-6 flex flex-col justify-between tp-bg">
           <div className="flex items-center justify-between">
-            <div className="h-4 w-56 rounded bg-slate-500/15 animate-pulse" />
-            <div className="h-4 w-28 rounded bg-slate-500/15 animate-pulse" />
+            <div className="h-4 w-56 rounded tp-skeleton-shimmer" />
+            <div className="h-4 w-28 rounded tp-skeleton-shimmer" />
           </div>
-          <div className="flex items-end gap-2 h-64 px-4">
+          <div className="flex items-end gap-2 h-72 px-4">
             {[42, 58, 52, 68, 60, 74, 65, 82, 76, 88, 70, 62, 79, 85, 90, 75, 68, 80].map((h, i) => (
               <div key={i} className="flex-1 flex flex-col items-center gap-1">
                 <div
-                  className="w-full rounded-sm bg-emerald-500/15 animate-pulse"
-                  style={{ height: `${h}%`, animationDelay: `${i * 55}ms` }}
+                  className="w-full rounded-sm tp-skeleton-shimmer"
+                  style={{ height: `${h}%` }}
                 />
               </div>
             ))}
@@ -1855,7 +2171,7 @@ export function TradingChart({
             )}
 
             <div
-              className={`flex w-full ${activeFullscreen ? 'flex-1 min-h-0' : 'h-[480px]'}`}
+              className={`flex w-full ${activeFullscreen ? 'flex-1 min-h-0' : 'h-[520px] xl:h-[570px]'}`}
             >
               <div
                 ref={chartCanvasWrapRef}
@@ -1888,7 +2204,7 @@ export function TradingChart({
                   <div
                     ref={rightLabelsRailRef}
                     aria-label="AI Target Price Labels"
-                    className="w-[162px] shrink-0 h-full border-l tp-border tp-inset relative overflow-hidden pointer-events-none select-none"
+                    className="w-[126px] sm:w-[162px] shrink-0 h-full border-l tp-border tp-inset relative overflow-hidden pointer-events-none select-none"
                   />
                 )}
             </div>
@@ -1899,6 +2215,8 @@ export function TradingChart({
                 key={paneCfg.id}
                 config={paneCfg}
                 bars={currentBars}
+                datasetSeq={datasetVersion}
+                liveTickBar={liveTickBar}
                 onConfigure={(id) => {
                   setEditingIndicatorId(id);
                   setIndicatorsModalOpen(true);
@@ -1944,7 +2262,12 @@ export function TradingChart({
             >
               {candles.marketSession.label}
             </span>
-            <span>Updated: {lastUpdatedLabel || new Date(candles.lastUpdated).toLocaleTimeString()}</span>
+            <span>
+              Updated:{' '}
+              <span ref={lastUpdatedSpanRef}>
+                {new Date(candles.lastUpdated).toLocaleTimeString()}
+              </span>
+            </span>
             {candles.historicalCoverage && (
               <span
                 className={
@@ -1980,4 +2303,4 @@ export function TradingChart({
       />
     </div>
   );
-}
+});

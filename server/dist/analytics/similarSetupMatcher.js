@@ -45,9 +45,18 @@ function detectCausalSetupRegime(params) {
     const b = bars[idx];
     const prev = idx > 0 ? bars[idx - 1] : b;
     const lookbackStart = Math.max(0, idx - 20);
-    const priorBars = bars.slice(lookbackStart, idx);
-    const priorHigh20 = priorBars.length > 0 ? Math.max(...priorBars.map((x) => x.high)) : b.high;
-    const priorLow20 = priorBars.length > 0 ? Math.min(...priorBars.map((x) => x.low)) : b.low;
+    let priorHigh20 = -Infinity;
+    let priorLow20 = Infinity;
+    for (let p = lookbackStart; p < idx; p++) {
+        if (bars[p].high > priorHigh20)
+            priorHigh20 = bars[p].high;
+        if (bars[p].low < priorLow20)
+            priorLow20 = bars[p].low;
+    }
+    if (priorHigh20 === -Infinity)
+        priorHigh20 = b.high;
+    if (priorLow20 === Infinity)
+        priorLow20 = b.low;
     const isBullEngulfing = prev.close < prev.open && b.close > b.open && b.close >= prev.open && b.open <= prev.close;
     const isBearEngulfing = prev.close > prev.open && b.close < b.open && b.close <= prev.open && b.open >= prev.close;
     const range = Math.max(1e-9, b.high - b.low);
@@ -121,14 +130,23 @@ function buildFingerprintAt(idx, bars, series) {
     const vwapBiasAtr = vw !== null ? (b.close - vw) / atr : null;
     let volumeRatio = null;
     if (idx >= 20 && b.volume > 0) {
-        const prev20 = bars.slice(idx - 20, idx);
-        const avgVol = prev20.reduce((acc, x) => acc + x.volume, 0) / 20;
+        let volSum = 0;
+        for (let vIdx = idx - 20; vIdx < idx; vIdx++) {
+            volSum += bars[vIdx].volume;
+        }
+        const avgVol = volSum / 20;
         if (avgVol > 0)
             volumeRatio = b.volume / avgVol;
     }
-    const srLookback = bars.slice(Math.max(0, idx - 50), idx + 1);
-    const lowBound = Math.min(...srLookback.map((x) => x.low));
-    const highBound = Math.max(...srLookback.map((x) => x.high));
+    const srStart = Math.max(0, idx - 50);
+    let lowBound = Infinity;
+    let highBound = -Infinity;
+    for (let srIdx = srStart; srIdx <= idx; srIdx++) {
+        if (bars[srIdx].low < lowBound)
+            lowBound = bars[srIdx].low;
+        if (bars[srIdx].high > highBound)
+            highBound = bars[srIdx].high;
+    }
     const supportDistAtr = Math.max(0, (b.close - lowBound) / atr);
     const resistanceDistAtr = Math.max(0, (highBound - b.close) / atr);
     const range = Math.max(1e-9, b.high - b.low);
@@ -610,20 +628,50 @@ function simulateMatchedTradesForDirection(params) {
         perMatch,
     };
 }
+export const DEFAULT_HISTORICAL_STRATEGY_VERSION = 'HIST_BACKTEST_V2';
+const MAX_HISTORICAL_CACHE_ENTRIES = 60;
+const historicalSetupCache = new Map();
+let historicalCacheHits = 0;
+let historicalCacheMisses = 0;
+export function clearHistoricalMatcherCache() {
+    historicalSetupCache.clear();
+    historicalCacheHits = 0;
+    historicalCacheMisses = 0;
+}
+export function getHistoricalMatcherCacheStats() {
+    return {
+        entries: historicalSetupCache.size,
+        hits: historicalCacheHits,
+        misses: historicalCacheMisses,
+    };
+}
 export function findSimilarHistoricalSetups(params) {
-    const { bars, symbol, timeframe, similarityThreshold = 68, evaluationHorizonBars = 24, minimumSampleSize = 8, } = params;
-    // Strictly constrain historical pattern scan to the last 6 months (180 days) relative to the latest bar,
-    // while allowing prior bars in the array to warm up long-period indicators (e.g. EMA 200).
-    const SIX_MONTHS_SEC = 180 * 86400;
+    const { bars, symbol, timeframe, similarityThreshold = 68, evaluationHorizonBars = 24, minimumSampleSize = 8, lookbackDays = 180, strategyVersion = DEFAULT_HISTORICAL_STRATEGY_VERSION, } = params;
+    // Constrain historical pattern scan to the configured 6-10 month lookback window relative to latest bar,
+    // while keeping earlier bars for long-period indicator warm-up (e.g. EMA 200).
+    const lookbackSec = Math.max(30, lookbackDays) * 86400;
     const latestBarTime = bars[bars.length - 1]?.time ?? 0;
-    const sixMonthsCutoffSec = latestBarTime - SIX_MONTHS_SEC;
-    const firstInWindowIdx = bars.findIndex((b) => b.time >= sixMonthsCutoffSec);
+    const latestBarClose = bars[bars.length - 1]?.close ?? 0;
+    const windowCutoffSec = latestBarTime - lookbackSec;
+    const firstInWindowIdx = bars.findIndex((b) => b.time >= windowCutoffSec);
     const windowStartIdx = firstInWindowIdx >= 0 ? firstInWindowIdx : 0;
     const windowBarsCount = Math.max(0, bars.length - windowStartIdx);
+    const cacheKey = `${symbol.toUpperCase()}:${timeframe}:${strategyVersion}:${lookbackDays}:${bars.length}:${bars[windowStartIdx]?.time ?? 0}:${latestBarTime}:${latestBarClose}:${similarityThreshold}:${evaluationHorizonBars}:${minimumSampleSize}`;
+    const cached = historicalSetupCache.get(cacheKey);
+    if (cached) {
+        historicalCacheHits += 1;
+        historicalSetupCache.delete(cacheKey);
+        historicalSetupCache.set(cacheKey, cached);
+        return { ...cached, cacheHit: true };
+    }
+    historicalCacheMisses += 1;
     const startIso = bars[windowStartIdx] ? new Date(bars[windowStartIdx].time * 1000).toISOString() : '';
     const endIso = bars[bars.length - 1]
         ? new Date(bars[bars.length - 1].time * 1000).toISOString()
         : '';
+    const lookbackDaysScanned = bars[windowStartIdx] && bars[bars.length - 1]
+        ? Math.max(1, Math.round((bars[bars.length - 1].time - bars[windowStartIdx].time) / 86400))
+        : 0;
     const closes = bars.map((b) => b.close);
     const series = {
         ema9: computeEma(closes, 9),
@@ -681,10 +729,15 @@ export function findSimilarHistoricalSetups(params) {
             detectedCurrentRegime: currentFp?.setupRegime ?? 'RANGE',
             detectedCurrentBos: currentFp?.bosSignal ?? 'NONE',
             currentPatternTag: currentFp?.patternTag ?? 'Unavailable',
+            lookbackDaysScanned,
+            strategyVersion,
+            cacheHit: false,
+            inconclusiveCount: 0,
+            historicalCalculationNote: `Insufficient History: 0 valid historical matches (${bars.length} bar(s) available; min 100 needed).`,
             longLevelStats: emptyLevelStats('LONG'),
             shortLevelStats: emptyLevelStats('SHORT'),
             dateRange: { startIso, endIso, barsScanned: windowBarsCount },
-            methodologySummary: 'Last 6 months causal multi-factor pattern fingerprint (EMA 9/20/50/100/200, Breakout/Reversal, BOS/CHoCH, RSI, MACD, VWAP, S/R ATR dist, Volatility, Volume) evaluated over non-overlapping fixed forward horizons with gap/intra-bar ambiguity exclusion.',
+            methodologySummary: `Historical causal multi-factor pattern backtest over ${lookbackDaysScanned} days (EMA 9/20/50/100/200, Breakout/Reversal, BOS/CHoCH, RSI, MACD, VWAP, S/R ATR dist, Volatility, Volume) using non-overlapping forward horizons and strict ambiguity exclusion.`,
             thresholdRuleLabel: 'First-touch ±1.5 × ATR(14) & cost-adjusted SL/TP1/TP2 simulation within 24 bars',
             currentFingerprintSummary: 'Unavailable',
             matches: [],
@@ -788,7 +841,11 @@ export function findSimilarHistoricalSetups(params) {
         };
     })
         .reverse();
-    return {
+    const inconclusiveCount = ambiguousCount + unresolvedCount;
+    const historicalCalculationNote = validClassifiedOutcomes > 0 && bullishPct !== null && bearishPct !== null
+        ? `${bullishCount} bullish / ${validClassifiedOutcomes} valid (${bullishPct}%) and ${bearishCount} bearish / ${validClassifiedOutcomes} valid (${bearishPct}%) from ${rawMatched.length} non-overlapping matches; ${inconclusiveCount} inconclusive (${ambiguousCount} same-bar ambiguous, ${unresolvedCount} unresolved) excluded from denominator.`
+        : `${validClassifiedOutcomes} valid / ${rawMatched.length} matched (${inconclusiveCount} inconclusive) — below ${minimumSampleSize} minimum sample threshold.`;
+    const result = {
         symbol,
         timeframe,
         similarityThreshold,
@@ -800,6 +857,7 @@ export function findSimilarHistoricalSetups(params) {
         bearishCount,
         ambiguousCount,
         unresolvedCount,
+        inconclusiveCount,
         bullishPct,
         bearishPct,
         insufficientData,
@@ -808,6 +866,10 @@ export function findSimilarHistoricalSetups(params) {
         detectedCurrentRegime: currentFp.setupRegime ?? 'RANGE',
         detectedCurrentBos: currentFp.bosSignal ?? 'NONE',
         currentPatternTag: currentFp.patternTag ?? 'Range Equilibrium',
+        lookbackDaysScanned,
+        strategyVersion,
+        cacheHit: false,
+        historicalCalculationNote,
         longLevelStats: longSim.stats,
         shortLevelStats: shortSim.stats,
         dateRange: {
@@ -815,9 +877,16 @@ export function findSimilarHistoricalSetups(params) {
             endIso,
             barsScanned: windowBarsCount,
         },
-        methodologySummary: 'Last 6 months causal pattern fingerprint matching (EMA 9/20/50/100/200, Breakout/Reversal, BOS/CHoCH, RSI, MACD, VWAP, S/R ATR dist, Volatility, Volume) using 60/40 in-sample calibration / OOS evaluation, 8 bps slippage+fee adjustment, and strict ambiguity exclusion.',
+        methodologySummary: `${lookbackDaysScanned}-day (~${Math.max(1, Math.round(lookbackDaysScanned / 30))}M) causal pattern backtest (EMA 9/20/50/100/200, Breakout/Reversal, BOS/CHoCH, RSI, MACD, VWAP, S/R ATR dist, Volatility, Volume) using 60/40 in-sample calibration / OOS evaluation, 8 bps slippage+fee adjustment, and strict ambiguity exclusion.`,
         thresholdRuleLabel: 'First-touch ±1.5 × ATR(14) & cost-adjusted SL/TP1/TP2 simulation within 24 bars',
         currentFingerprintSummary,
         matches,
     };
+    if (historicalSetupCache.size >= MAX_HISTORICAL_CACHE_ENTRIES) {
+        const oldestKey = historicalSetupCache.keys().next().value;
+        if (oldestKey)
+            historicalSetupCache.delete(oldestKey);
+    }
+    historicalSetupCache.set(cacheKey, result);
+    return result;
 }

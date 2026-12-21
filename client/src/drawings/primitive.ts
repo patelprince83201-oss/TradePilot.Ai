@@ -276,15 +276,32 @@ class DrawingsPaneRenderer implements ISeriesPrimitivePaneRenderer {
           case 'regression_trend': {
             const tMin = Math.min(d.points[0].time, d.points[1].time);
             const tMax = Math.max(d.points[0].time, d.points[1].time);
-            const sliceBars = state.bars.filter((b) => b.time >= tMin && b.time <= tMax);
-            if (sliceBars.length >= 3) {
-              const n = sliceBars.length;
+            // Binary search visible bounds in O(log N) instead of scanning entire dataset
+            let lo = 0;
+            let hi = state.bars.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (state.bars[mid].time < tMin) lo = mid + 1;
+              else hi = mid;
+            }
+            const startIdx = lo;
+            lo = startIdx;
+            hi = state.bars.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (state.bars[mid].time <= tMax) lo = mid + 1;
+              else hi = mid;
+            }
+            const endIdx = lo;
+            const n = endIdx - startIdx;
+            if (n >= 3) {
               let sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
               for (let idx = 0; idx < n; idx++) {
+                const barClose = state.bars[startIdx + idx].close;
                 sumX += idx;
-                sumY += sliceBars[idx].close;
+                sumY += barClose;
                 sumXX += idx * idx;
-                sumXY += idx * sliceBars[idx].close;
+                sumXY += idx * barClose;
               }
               const denom = Math.max(1e-9, n * sumXX - sumX * sumX);
               const slope = (n * sumXY - sumX * sumY) / denom;
@@ -292,17 +309,19 @@ class DrawingsPaneRenderer implements ISeriesPrimitivePaneRenderer {
               let sqErr = 0;
               for (let idx = 0; idx < n; idx++) {
                 const pred = slope * idx + intercept;
-                sqErr += (sliceBars[idx].close - pred) ** 2;
+                sqErr += (state.bars[startIdx + idx].close - pred) ** 2;
               }
               const stdDev = Math.sqrt(sqErr / n) * 1.5;
               const pStart = intercept;
               const pEnd = slope * (n - 1) + intercept;
-              const sMid = toPx({ time: sliceBars[0].time, price: pStart });
-              const eMid = toPx({ time: sliceBars[n - 1].time, price: pEnd });
-              const sUp = toPx({ time: sliceBars[0].time, price: pStart + stdDev });
-              const eUp = toPx({ time: sliceBars[n - 1].time, price: pEnd + stdDev });
-              const sLo = toPx({ time: sliceBars[0].time, price: pStart - stdDev });
-              const eLo = toPx({ time: sliceBars[n - 1].time, price: pEnd - stdDev });
+              const firstT = state.bars[startIdx].time;
+              const lastT = state.bars[endIdx - 1].time;
+              const sMid = toPx({ time: firstT, price: pStart });
+              const eMid = toPx({ time: lastT, price: pEnd });
+              const sUp = toPx({ time: firstT, price: pStart + stdDev });
+              const eUp = toPx({ time: lastT, price: pEnd + stdDev });
+              const sLo = toPx({ time: firstT, price: pStart - stdDev });
+              const eLo = toPx({ time: lastT, price: pEnd - stdDev });
               if (sMid && eMid && sUp && eUp && sLo && eLo) {
                 ctx.fillStyle = hexToRgba(d.style.color, 0.10);
                 ctx.beginPath();

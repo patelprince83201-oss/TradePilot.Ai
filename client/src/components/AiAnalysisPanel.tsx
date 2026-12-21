@@ -21,7 +21,7 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { validateAiTradeGeometry } from '../drawings/aiLevelsValidation';
 import type {
   AiAnalysisResult,
@@ -82,7 +82,7 @@ function formatIst(iso: string | null): string {
   );
 }
 
-export function AiAnalysisPanel({
+export const AiAnalysisPanel = memo(function AiAnalysisPanel({
   instrument,
   timeframe,
   compact = false,
@@ -138,10 +138,16 @@ export function AiAnalysisPanel({
     user?.role === 'admin' || credits?.mode === 'ADMIN_UNLIMITED'
   );
 
-  const fmt = (v: number | null | undefined) =>
-    v === null || v === undefined
-      ? '—'
-      : v.toLocaleString(undefined, { maximumFractionDigits: v < 10 ? 4 : 2 });
+  const fmt = (v: number | null | undefined) => {
+    if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+    const absV = Math.abs(v);
+    let maxDec = absV < 0.0001 ? 8 : absV < 0.001 ? 7 : absV < 0.01 ? 6 : absV < 0.1 ? 5 : absV < 10 ? 4 : 2;
+    const tick = instrument.tickSize;
+    if (tick && Number.isFinite(tick) && tick > 0 && tick < 1) {
+      maxDec = Math.max(maxDec, Math.min(8, Math.ceil(-Math.log10(tick))));
+    }
+    return v.toLocaleString(undefined, { maximumFractionDigits: Math.min(8, maxDec) });
+  };
 
   const signalBadge = (sig: AiAnalysisResult['signal']) => {
     if (sig === 'LONG') return 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40';
@@ -219,21 +225,23 @@ export function AiAnalysisPanel({
 
   return (
     <div
-      className={`rounded-xl border tp-surface flex flex-col ${
-        compact ? 'lg:max-h-[calc(100vh-8.5rem)]' : ''
+      className={`rounded-xl border tp-border tp-surface flex flex-col overflow-hidden ${
+        compact ? 'lg:max-h-[calc(100vh-7.5rem)]' : ''
       }`}
     >
       {/* Top Pinned AI ANALYZE Header */}
-      <div className="p-3.5 border-b tp-border space-y-2.5 shrink-0">
+      <div className="p-3.5 border-b tp-border tp-elevated space-y-2.5 shrink-0">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Brain className="w-4 h-4 text-sky-400 shrink-0" />
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="h-7 w-7 rounded-lg bg-sky-500/15 border border-sky-500/35 flex items-center justify-center shrink-0">
+              <Brain className="w-4 h-4 text-sky-400" />
+            </div>
             <div className="truncate">
               <h3 className="text-xs font-semibold uppercase tracking-wider tp-text truncate">
-                AI Analysis · {instrument.symbol}
+                AI Intelligence · {instrument.symbol}
               </h3>
               <div className="text-[10px] font-mono tp-dim">
-                Interval {timeframe} · Min 1:2 R:R
+                {timeframe.toUpperCase()} · Min 1:2 Risk/Reward
               </div>
             </div>
           </div>
@@ -245,7 +253,7 @@ export function AiAnalysisPanel({
                   type="button"
                   onClick={onToggleAiLevels}
                   title={showAiLevels ? 'Hide AI Entry/SL/TP lines' : 'Show AI Entry/SL/TP lines'}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium cursor-pointer ${
+                  className={`tp-press h-7 inline-flex items-center gap-1 px-2 rounded-md border text-[10px] font-medium cursor-pointer ${
                     showAiLevels
                       ? 'border-blue-500/50 bg-blue-500/15 text-blue-400'
                       : 'tp-border tp-inset tp-muted'
@@ -259,7 +267,7 @@ export function AiAnalysisPanel({
                     type="button"
                     onClick={onToggleAiBoxes}
                     title={showAiBoxes ? 'Hide R:R shaded boxes' : 'Show R:R shaded boxes'}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium cursor-pointer ${
+                    className={`tp-press h-7 inline-flex items-center gap-1 px-2 rounded-md border text-[10px] font-medium cursor-pointer ${
                       showAiBoxes
                         ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
                         : 'tp-border tp-inset tp-muted'
@@ -275,7 +283,7 @@ export function AiAnalysisPanel({
               <button
                 type="button"
                 onClick={() => setCollapsedBody((v) => !v)}
-                className="p-1 rounded border tp-border tp-inset tp-muted hover:tp-text cursor-pointer"
+                className="tp-press h-7 w-7 inline-flex items-center justify-center rounded-md border tp-border tp-inset tp-muted hover:tp-text cursor-pointer"
                 title={collapsedBody ? 'Expand analysis panel' : 'Collapse analysis panel'}
                 aria-label="Collapse or expand AI analysis panel"
               >
@@ -294,7 +302,7 @@ export function AiAnalysisPanel({
           type="button"
           onClick={onRunAnalysis}
           disabled={loading}
-          className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-sky-500 to-emerald-500 hover:from-sky-400 hover:to-emerald-400 text-slate-950 font-bold text-xs tracking-wide uppercase inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 shadow-sm"
+          className="tp-press w-full h-9 px-4 rounded-xl bg-gradient-to-r from-sky-500 to-emerald-500 hover:from-sky-400 hover:to-emerald-400 text-slate-950 font-bold text-xs tracking-wide uppercase inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 shadow-sm"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           {loading ? `Scanning ${instrument.symbol} (${timeframe})...` : 'AI ANALYZE'}
@@ -319,7 +327,7 @@ export function AiAnalysisPanel({
                     if (onHideAiDrawings) onHideAiDrawings();
                     else if (anyVisible) onToggleAiLevels();
                   }}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded border tp-border tp-surface text-[10px] font-medium tp-text hover:border-amber-500/50 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  className="tp-press h-6 inline-flex items-center gap-1 px-2 rounded-md border tp-border tp-surface text-[10px] font-medium tp-text hover:border-amber-500/50 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <EyeOff className="w-3 h-3 text-amber-400" />
                   Hide Drawings
@@ -333,7 +341,7 @@ export function AiAnalysisPanel({
                     if (onShowAiDrawings) onShowAiDrawings();
                     else if (!allVisible) onToggleAiLevels();
                   }}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-[10px] font-medium text-emerald-400 hover:bg-emerald-500/20 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  className="tp-press h-6 inline-flex items-center gap-1 px-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-[10px] font-medium text-emerald-400 hover:bg-emerald-500/20 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Eye className="w-3 h-3" />
                   Show Drawings
@@ -343,7 +351,7 @@ export function AiAnalysisPanel({
                   type="button"
                   disabled={!aiDrawingsActive}
                   onClick={() => setConfirmRemoveOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/35 text-[10px] font-medium text-rose-400 hover:bg-rose-500/10 cursor-pointer ml-auto disabled:opacity-40 disabled:cursor-not-allowed"
+                  className="tp-press h-6 inline-flex items-center gap-1 px-2 rounded-md border border-rose-500/35 text-[10px] font-medium text-rose-400 hover:bg-rose-500/10 cursor-pointer ml-auto disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Trash2 className="w-3 h-3" />
                   Remove Drawings
@@ -351,7 +359,7 @@ export function AiAnalysisPanel({
               </div>
 
               {confirmRemoveOpen && aiDrawingsActive && (
-                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-[10px] space-y-1.5">
+                <div className="tp-animate-scale-in rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-[10px] space-y-1.5">
                   <div className="text-rose-200 leading-snug">
                     Permanently remove AI Entry, SL, TP1/TP2 lines and Risk/Reward boxes from chart? Your AI report and manual drawings will remain.
                   </div>
@@ -359,7 +367,7 @@ export function AiAnalysisPanel({
                     <button
                       type="button"
                       onClick={() => setConfirmRemoveOpen(false)}
-                      className="px-2 py-0.5 rounded border tp-border tp-surface tp-muted hover:tp-text cursor-pointer"
+                      className="tp-press px-2 py-0.5 rounded border tp-border tp-surface tp-muted hover:tp-text cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -369,7 +377,7 @@ export function AiAnalysisPanel({
                         setConfirmRemoveOpen(false);
                         onRemoveAiAnalysis();
                       }}
-                      className="px-2.5 py-0.5 rounded bg-rose-500 hover:bg-rose-400 text-white font-semibold cursor-pointer"
+                      className="tp-press px-2.5 py-0.5 rounded bg-rose-500 hover:bg-rose-400 text-white font-semibold cursor-pointer"
                     >
                       Confirm Remove
                     </button>
@@ -383,7 +391,7 @@ export function AiAnalysisPanel({
                     <button
                       type="button"
                       onClick={onToggleAiTp1}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+                      className={`tp-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
                         showAiLevels && showAiTp1
                           ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
                           : 'tp-border tp-surface tp-muted'
@@ -397,7 +405,7 @@ export function AiAnalysisPanel({
                     <button
                       type="button"
                       onClick={onToggleAiTp2}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+                      className={`tp-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
                         showAiLevels && showAiTp2
                           ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
                           : 'tp-border tp-surface tp-muted'
@@ -411,7 +419,7 @@ export function AiAnalysisPanel({
                     <button
                       type="button"
                       onClick={onToggleAiSl}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+                      className={`tp-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
                         showAiLevels && showAiSl
                           ? 'border-rose-500/50 bg-rose-500/15 text-rose-400'
                           : 'tp-border tp-surface tp-muted'
@@ -532,22 +540,21 @@ export function AiAnalysisPanel({
       {!collapsedBody && (
         <div className="p-3.5 space-y-3.5 overflow-y-auto flex-1">
           {loading && (
-            <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3.5 space-y-2.5 text-[11px]">
+            <div className="tp-animate-fade-up rounded-xl border border-sky-500/35 bg-sky-500/8 p-3.5 space-y-2.5 text-[11px]">
               <div className="flex items-center justify-between gap-2">
                 <div className="font-semibold text-sky-400 flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 animate-pulse" />
-                  Deep Research Multi-Factor Analysis Running...
+                  <Sparkles className="w-3.5 h-3.5 animate-spin" />
+                  Deep Research Multi-Factor Scan...
                 </div>
-                <span className="text-[10px] font-mono text-sky-300">10-Stage Scan</span>
+                <span className="text-[10px] font-mono text-sky-300">10-Stage</span>
               </div>
-              <div className="h-1.5 rounded-full bg-slate-800/70 overflow-hidden">
-                <div className="h-full w-2/3 bg-gradient-to-r from-sky-400 via-emerald-400 to-sky-400 animate-pulse rounded-full" />
+              <div className="h-1.5 rounded-full bg-slate-800/80 overflow-hidden">
+                <div className="h-full w-full tp-skeleton-shimmer rounded-full" />
               </div>
-              <div className="tp-muted space-y-0.5 text-[10px] font-mono">
-                <div>1. Calculating RSI, MACD, EMA 9–200, DEMA 20, VWAP, BB, ATR & ADX</div>
-                <div>2. Analyzing MTF structure, S/R levels & candlestick patterns</div>
-                <div>3. Matching non-overlapping similar historical setups (MFE/MAE)</div>
-                <div>4. Synthesizing macro/news honesty & min 1:2 R:R levels</div>
+              <div className="tp-muted space-y-1 text-[10px] font-mono">
+                <div>1. Scanning RSI, MACD, EMA 9–200, VWAP, ATR & ADX</div>
+                <div>2. Detecting MTF market structure & key S/R zones</div>
+                <div>3. Matching historical setups & min 1:2 R:R levels</div>
               </div>
             </div>
           )}
@@ -586,7 +593,7 @@ export function AiAnalysisPanel({
           )}
 
           {activeAnalysis && (
-            <>
+            <div className="space-y-3 tp-animate-fade-up">
               {geometryCheck &&
                 !geometryCheck.valid &&
                 (activeAnalysis.direction ?? activeAnalysis.signal) !== 'WAIT' && (
@@ -595,12 +602,148 @@ export function AiAnalysisPanel({
                   </div>
                 )}
 
-              {/* 1. ONE Single Circular Bullish vs Bearish Probability Gauge */}
+              {/* 1. Circular Upward vs Downward Potential Gauge (Pinned First Directly Beneath AI ANALYZE) */}
               {activeAnalysis.similarSetupAnalysis && (
                 <WinRateGauge analysis={activeAnalysis.similarSetupAnalysis} />
               )}
 
-              {/* 2. Supporting Historical Evidence + View Historical Matches */}
+              {/* 2. Primary Trade Setup Intelligence Hero (Signal, Confidence, R:R, Entry, TP1, TP2, SL, S/R, Indicators) */}
+              <div className="rounded-xl border tp-border tp-inset p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border ${signalBadge(
+                        activeAnalysis.signal
+                      )}`}
+                    >
+                      {activeAnalysis.signal === 'LONG' && <TrendingUp className="w-3.5 h-3.5" />}
+                      {activeAnalysis.signal === 'SHORT' && <TrendingDown className="w-3.5 h-3.5" />}
+                      {activeAnalysis.signal === 'WAIT'
+                        ? 'WAIT / NO TRADE'
+                        : `${activeAnalysis.signal} SETUP`}
+                    </span>
+                    {activeAnalysis.entryType && (
+                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-400">
+                        {activeAnalysis.entryType === 'IMMEDIATE' ? 'IMMEDIATE' : 'CONDITIONAL'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-right font-mono text-[11px]">
+                    <div>
+                      <span className="tp-dim">Confidence </span>
+                      <strong className="tp-text text-xs">{activeAnalysis.aiConfidenceScore}%</strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold tp-text leading-snug">{activeAnalysis.setupType}</span>
+                  {activeAnalysis.currentMarketPrice !== undefined && (
+                    <span className="font-mono text-[10px] tp-muted shrink-0">
+                      Spot <strong className="tp-text">{fmt(activeAnalysis.currentMarketPrice)}</strong>
+                    </span>
+                  )}
+                </div>
+
+                {/* Key Price Levels Grid (Entry, TP1, TP2, Stop Loss, Risk/Reward) */}
+                {activeAnalysis.signal !== 'WAIT' && (
+                  <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
+                    <div className="rounded-lg border border-blue-500/35 bg-blue-500/8 p-2 border-l-2 border-l-blue-400">
+                      <div className="text-[9px] text-blue-400 uppercase tracking-wider">Entry</div>
+                      <div className="font-bold tp-text text-xs tabular-nums">{fmt(activeAnalysis.entryPrice)}</div>
+                      {activeAnalysis.entryZone && (
+                        <div className="text-[9px] tp-dim truncate">
+                          {fmt(activeAnalysis.entryZone.low)}–{fmt(activeAnalysis.entryZone.high)}
+                        </div>
+                      )}
+                    </div>
+                    <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 border-l-2 border-l-rose-400">
+                      <div className="text-[9px] text-rose-400 uppercase tracking-wider">Stop Loss</div>
+                      <div className="font-bold text-rose-300 text-xs tabular-nums">{fmt(activeAnalysis.stopLoss)}</div>
+                      <div className="text-[9px] tp-dim">
+                        R:R {activeAnalysis.tp1RiskReward || `1:${activeAnalysis.riskRewardRatio?.toFixed(2) ?? '—'}`}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2 border-l-2 border-l-emerald-400">
+                      <div className="text-[9px] text-emerald-400 uppercase tracking-wider">Target 1 (TP1)</div>
+                      <div className="font-bold text-emerald-300 text-xs tabular-nums">{fmt(activeAnalysis.target1)}</div>
+                      <div className="text-[9px] text-emerald-400/80">
+                        {activeAnalysis.tp1RiskReward || `1:${activeAnalysis.riskRewardRatio?.toFixed(2) ?? '—'}`}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/8 p-2 border-l-2 border-l-emerald-500">
+                      <div className="text-[9px] text-emerald-400 uppercase tracking-wider">Target 2 (TP2)</div>
+                      <div className="font-bold text-emerald-300 text-xs tabular-nums">{fmt(activeAnalysis.target2)}</div>
+                      {activeAnalysis.tp2RiskReward && (
+                        <div className="text-[9px] text-emerald-400/80">{activeAnalysis.tp2RiskReward}</div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Trend, Support/Resistance & Indicator Summary Matrix */}
+                <div className="rounded-lg border tp-border tp-surface p-2.5 space-y-2 text-[10px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono">
+                    <span className={`px-1.5 py-0.5 rounded border ${biasBadge(activeAnalysis.trendDirection === 'BULLISH' ? 'BULLISH' : activeAnalysis.trendDirection === 'BEARISH' ? 'BEARISH' : 'NEUTRAL')}`}>
+                      Trend: {activeAnalysis.trendDirection}
+                    </span>
+                    {activeAnalysis.adxTrendStrength && (
+                      <span className="px-1.5 py-0.5 rounded border tp-border tp-inset tp-muted">
+                        ADX{activeAnalysis.summary?.adx14 ? ` ${activeAnalysis.summary.adx14}` : ''} · {activeAnalysis.adxTrendStrength}
+                      </span>
+                    )}
+                    <span className="px-1.5 py-0.5 rounded border tp-border tp-inset tp-muted">
+                      {activeAnalysis.marketStructure}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 font-mono">
+                    <div className="rounded border border-emerald-500/25 bg-emerald-500/5 px-2 py-1">
+                      <span className="text-[9px] text-emerald-400 uppercase block">Support Levels</span>
+                      <span className="tp-text truncate block">
+                        {activeAnalysis.supportLevels.length > 0
+                          ? activeAnalysis.supportLevels.slice(0, 2).map((v) => fmt(v)).join(' · ')
+                          : '—'}
+                      </span>
+                    </div>
+                    <div className="rounded border border-rose-500/25 bg-rose-500/5 px-2 py-1">
+                      <span className="text-[9px] text-rose-400 uppercase block">Resistance Levels</span>
+                      <span className="tp-text truncate block">
+                        {activeAnalysis.resistanceLevels.length > 0
+                          ? activeAnalysis.resistanceLevels.slice(0, 2).map((v) => fmt(v)).join(' · ')
+                          : '—'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="pt-1 border-t tp-border flex items-center justify-between gap-2 font-mono">
+                    <span className="tp-dim">Indicators:</span>
+                    <span className="tp-text truncate text-right">{activeAnalysis.indicatorConfirmationSummary}</span>
+                  </div>
+                </div>
+
+                {activeAnalysis.entryCondition && (
+                  <div className="text-[10px] font-mono text-sky-400/90 leading-snug">
+                    {activeAnalysis.entryCondition}
+                  </div>
+                )}
+
+                {activeAnalysis.dataQuality.warnings.length > 0 && (
+                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2 text-[10px] text-amber-400 space-y-0.5">
+                    <div className="font-semibold flex items-center gap-1">
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      Setup Guardrails
+                    </div>
+                    {activeAnalysis.dataQuality.warnings.map((w, idx) => (
+                      <div key={idx}>• {w}</div>
+                    ))}
+                  </div>
+                )}
+
+                <p className="text-[11px] tp-muted leading-relaxed">{activeAnalysis.narrative}</p>
+              </div>
+
+              {/* 3. Supporting Historical Evidence + View Historical Matches */}
               {activeAnalysis.similarSetupAnalysis && (
                 <div className="rounded-xl border tp-border tp-inset p-3 space-y-2.5 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
@@ -611,10 +754,10 @@ export function AiAnalysisPanel({
                       type="button"
                       onClick={() => setMatchesModalOpen(true)}
                       disabled={activeAnalysis.similarSetupAnalysis.matches.length === 0}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-sky-500/40 bg-sky-500/15 text-sky-400 font-medium text-[10px] cursor-pointer disabled:opacity-40"
+                      className="tp-press inline-flex items-center gap-1 px-2 py-1 rounded-md border border-sky-500/40 bg-sky-500/15 text-sky-400 font-medium text-[10px] cursor-pointer disabled:opacity-40"
                     >
                       <History className="w-3 h-3" />
-                      View Historical Matches ({activeAnalysis.similarSetupAnalysis.similarSetupsFound})
+                      View Matches ({activeAnalysis.similarSetupAnalysis.similarSetupsFound})
                     </button>
                   </div>
 
@@ -639,27 +782,64 @@ export function AiAnalysisPanel({
                       </strong>
                     </div>
                     <div className="rounded border tp-border tp-surface p-2">
-                      <span className="tp-dim block">Bullish / Bearish</span>
+                      <span className="tp-dim block">Successful / Failed</span>
                       <span className="text-xs font-semibold">
                         <span className="text-emerald-400">
-                          {activeAnalysis.similarSetupAnalysis.bullishCount}
+                          {activeAnalysis.historicalLevelStats?.tp1HitCount ??
+                            activeAnalysis.similarSetupAnalysis.bullishCount}
                         </span>{' '}
                         /{' '}
                         <span className="text-rose-400">
-                          {activeAnalysis.similarSetupAnalysis.bearishCount}
+                          {activeAnalysis.historicalLevelStats?.slHitCount ??
+                            activeAnalysis.similarSetupAnalysis.bearishCount}
                         </span>
                       </span>
                     </div>
                     <div className="rounded border tp-border tp-surface p-2">
-                      <span className="tp-dim block">Ambiguous / Unres.</span>
+                      <span className="tp-dim block">Inconclusive (Excl.)</span>
                       <span className="tp-muted text-xs">
-                        {activeAnalysis.similarSetupAnalysis.ambiguousCount} /{' '}
-                        {activeAnalysis.similarSetupAnalysis.unresolvedCount}
+                        {activeAnalysis.similarSetupAnalysis.inconclusiveCount ??
+                          activeAnalysis.similarSetupAnalysis.ambiguousCount +
+                            activeAnalysis.similarSetupAnalysis.unresolvedCount}{' '}
+                        <span className="text-[9px] tp-dim">
+                          ({activeAnalysis.similarSetupAnalysis.ambiguousCount} amb /{' '}
+                          {activeAnalysis.similarSetupAnalysis.unresolvedCount} unres)
+                        </span>
                       </span>
                     </div>
                   </div>
 
-                  {/* Independent TP1, TP2 & Stop Loss Historical Hit Rates */}
+                  {/* Clear 3-Way Distinction: Historical Pattern Rate vs Current Direction vs AI Confidence */}
+                  <div className="rounded-lg border tp-border tp-surface p-2 space-y-1 text-[10px]">
+                    <div className="flex items-center justify-between gap-2 font-mono">
+                      <span className="tp-dim">A. Historical Pattern Rate:</span>
+                      <span className="tp-text">
+                        {activeAnalysis.similarSetupAnalysis.insufficientData
+                          ? 'Insufficient sample'
+                          : `${activeAnalysis.similarSetupAnalysis.bullishPct}% Up / ${activeAnalysis.similarSetupAnalysis.bearishPct}% Down`}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 font-mono">
+                      <span className="tp-dim">B. Est. Current Direction:</span>
+                      <span className="tp-text">
+                        {activeAnalysis.signal} ({activeAnalysis.trendDirection})
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 font-mono">
+                      <span className="tp-dim">C. AI Conf. & Data Quality:</span>
+                      <span className="tp-text">
+                        {activeAnalysis.aiConfidenceScore}% · {activeAnalysis.dataQuality.freshnessLabel}
+                      </span>
+                    </div>
+                  </div>
+
+                  {activeAnalysis.similarSetupAnalysis.historicalCalculationNote && (
+                    <div className="text-[10px] tp-muted leading-snug bg-sky-500/5 border border-sky-500/20 rounded-lg px-2.5 py-1.5 font-mono">
+                      {activeAnalysis.similarSetupAnalysis.historicalCalculationNote}
+                    </div>
+                  )}
+
+                  {/* Independent TP1, TP2 & Stop Loss Historical Hit Rates + LONG vs SHORT Performance */}
                   {activeAnalysis.similarSetupAnalysis.insufficientData ? (
                     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[10px] text-amber-400 font-medium">
                       Insufficient Historical Data —{' '}
@@ -667,46 +847,80 @@ export function AiAnalysisPanel({
                         'Minimum non-overlapping historical sample size not reached.'}
                     </div>
                   ) : (
-                    activeAnalysis.historicalLevelStats && (
-                      <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
-                        <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-2">
-                          <span className="text-emerald-400 block text-[9px]">TP1 Hit Rate</span>
-                          <strong className="tp-text text-xs">
-                            {activeAnalysis.historicalLevelStats.tp1HitRatePct !== null
-                              ? `${activeAnalysis.historicalLevelStats.tp1HitRatePct}%`
-                              : 'N/A'}
-                          </strong>
-                          <span className="block text-[9px] tp-dim">
-                            {activeAnalysis.historicalLevelStats.tp1HitCount}/
-                            {activeAnalysis.historicalLevelStats.validTrades} hits
-                          </span>
+                    <>
+                      {activeAnalysis.historicalLevelStats && (
+                        <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
+                          <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-2">
+                            <span className="text-emerald-400 block text-[9px]">TP1 Hit Rate</span>
+                            <strong className="tp-text text-xs">
+                              {activeAnalysis.historicalLevelStats.tp1HitRatePct !== null
+                                ? `${activeAnalysis.historicalLevelStats.tp1HitRatePct}%`
+                                : 'N/A'}
+                            </strong>
+                            <span className="block text-[9px] tp-dim">
+                              {activeAnalysis.historicalLevelStats.tp1HitCount}/
+                              {activeAnalysis.historicalLevelStats.validTrades} hits
+                            </span>
+                          </div>
+                          <div className="rounded border border-emerald-500/30 bg-emerald-500/5 p-2">
+                            <span className="text-emerald-300 block text-[9px]">TP2 Hit Rate</span>
+                            <strong className="tp-text text-xs">
+                              {activeAnalysis.historicalLevelStats.tp2HitRatePct !== null
+                                ? `${activeAnalysis.historicalLevelStats.tp2HitRatePct}%`
+                                : 'N/A'}
+                            </strong>
+                            <span className="block text-[9px] tp-dim">
+                              {activeAnalysis.historicalLevelStats.tp2HitCount}/
+                              {activeAnalysis.historicalLevelStats.validTrades} hits
+                            </span>
+                          </div>
+                          <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2">
+                            <span className="text-rose-400 block text-[9px]">SL Hit Rate</span>
+                            <strong className="tp-text text-xs">
+                              {activeAnalysis.historicalLevelStats.slHitRatePct !== null
+                                ? `${activeAnalysis.historicalLevelStats.slHitRatePct}%`
+                                : 'N/A'}
+                            </strong>
+                            <span className="block text-[9px] tp-dim">
+                              {activeAnalysis.historicalLevelStats.slHitCount}/
+                              {activeAnalysis.historicalLevelStats.validTrades} hits
+                            </span>
+                          </div>
                         </div>
-                        <div className="rounded border border-emerald-500/30 bg-emerald-500/5 p-2">
-                          <span className="text-emerald-300 block text-[9px]">TP2 Hit Rate</span>
-                          <strong className="tp-text text-xs">
-                            {activeAnalysis.historicalLevelStats.tp2HitRatePct !== null
-                              ? `${activeAnalysis.historicalLevelStats.tp2HitRatePct}%`
-                              : 'N/A'}
-                          </strong>
-                          <span className="block text-[9px] tp-dim">
-                            {activeAnalysis.historicalLevelStats.tp2HitCount}/
-                            {activeAnalysis.historicalLevelStats.validTrades} hits
-                          </span>
-                        </div>
-                        <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2">
-                          <span className="text-rose-400 block text-[9px]">SL Hit Rate</span>
-                          <strong className="tp-text text-xs">
-                            {activeAnalysis.historicalLevelStats.slHitRatePct !== null
-                              ? `${activeAnalysis.historicalLevelStats.slHitRatePct}%`
-                              : 'N/A'}
-                          </strong>
-                          <span className="block text-[9px] tp-dim">
-                            {activeAnalysis.historicalLevelStats.slHitCount}/
-                            {activeAnalysis.historicalLevelStats.validTrades} hits
-                          </span>
-                        </div>
-                      </div>
-                    )
+                      )}
+
+                      {activeAnalysis.similarSetupAnalysis.longLevelStats &&
+                        activeAnalysis.similarSetupAnalysis.shortLevelStats && (
+                          <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+                            <div className="rounded border tp-border tp-surface px-2 py-1.5">
+                              <span className="text-[9px] text-emerald-400 uppercase block">
+                                Historical LONG
+                              </span>
+                              <span className="tp-text">
+                                TP1{' '}
+                                {activeAnalysis.similarSetupAnalysis.longLevelStats.tp1HitRatePct !== null
+                                  ? `${activeAnalysis.similarSetupAnalysis.longLevelStats.tp1HitRatePct}%`
+                                  : 'N/A'}{' '}
+                                ({activeAnalysis.similarSetupAnalysis.longLevelStats.tp1HitCount}/
+                                {activeAnalysis.similarSetupAnalysis.longLevelStats.validTrades})
+                              </span>
+                            </div>
+                            <div className="rounded border tp-border tp-surface px-2 py-1.5">
+                              <span className="text-[9px] text-rose-400 uppercase block">
+                                Historical SHORT
+                              </span>
+                              <span className="tp-text">
+                                TP1{' '}
+                                {activeAnalysis.similarSetupAnalysis.shortLevelStats.tp1HitRatePct !== null
+                                  ? `${activeAnalysis.similarSetupAnalysis.shortLevelStats.tp1HitRatePct}%`
+                                  : 'N/A'}{' '}
+                                ({activeAnalysis.similarSetupAnalysis.shortLevelStats.tp1HitCount}/
+                                {activeAnalysis.similarSetupAnalysis.shortLevelStats.validTrades})
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                    </>
                   )}
 
                   <div className="space-y-0.5 text-[10px] tp-muted font-mono border-t tp-border pt-2">
@@ -745,126 +959,6 @@ export function AiAnalysisPanel({
                   </div>
                 </div>
               )}
-
-              {/* 3. Final AI Trade Decision & Entry/SL/TP Levels */}
-              <div className="rounded-xl border tp-border tp-inset p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${signalBadge(
-                        activeAnalysis.signal
-                      )}`}
-                    >
-                      {activeAnalysis.signal === 'LONG' && <TrendingUp className="w-3.5 h-3.5" />}
-                      {activeAnalysis.signal === 'SHORT' && <TrendingDown className="w-3.5 h-3.5" />}
-                      {activeAnalysis.signal === 'WAIT'
-                        ? 'WAIT / NO TRADE'
-                        : `${activeAnalysis.signal} SETUP`}
-                    </span>
-                    {activeAnalysis.entryType && (
-                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-400">
-                        {activeAnalysis.entryType === 'IMMEDIATE' ? 'IMMEDIATE ENTRY' : 'CONDITIONAL'}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-right font-mono text-[11px]">
-                    <div className="tp-muted">
-                      AI Confidence:{' '}
-                      <strong className="tp-text">{activeAnalysis.aiConfidenceScore}%</strong>
-                    </div>
-                    <div className="text-[9px] tp-dim">(Separate from Historical Hit Rate)</div>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold tp-text">{activeAnalysis.setupType}</span>
-                  {activeAnalysis.currentMarketPrice !== undefined && (
-                    <span className="font-mono text-[10px] tp-muted">
-                      Spot: <strong className="tp-text">{fmt(activeAnalysis.currentMarketPrice)}</strong>
-                    </span>
-                  )}
-                </div>
-
-                {(activeAnalysis.marketSentiment || activeAnalysis.adxTrendStrength) && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
-                    {activeAnalysis.marketSentiment && (
-                      <span className={`px-1.5 py-0.5 rounded border ${biasBadge(activeAnalysis.marketSentiment)}`}>
-                        Sentiment: {activeAnalysis.marketSentiment}
-                      </span>
-                    )}
-                    {activeAnalysis.adxTrendStrength && (
-                      <span className="px-1.5 py-0.5 rounded border tp-border tp-surface tp-muted">
-                        Trend Strength (ADX{activeAnalysis.summary?.adx14 ? ` ${activeAnalysis.summary.adx14}` : ''}):{' '}
-                        <strong className="tp-text">{activeAnalysis.adxTrendStrength}</strong>
-                      </span>
-                    )}
-                    <span className="px-1.5 py-0.5 rounded border tp-border tp-surface tp-muted">
-                      Regime: <strong className="tp-text">{activeAnalysis.trendDirection}</strong>
-                    </span>
-                  </div>
-                )}
-
-                {activeAnalysis.entryCondition && (
-                  <div className="text-[10px] font-mono text-sky-400/90 leading-snug">
-                    {activeAnalysis.entryCondition}
-                  </div>
-                )}
-
-                {activeAnalysis.signal !== 'WAIT' && (
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
-                      <div className="rounded-lg border border-blue-500/40 bg-blue-500/10 p-2">
-                        <div className="text-[9px] text-blue-400 uppercase">Entry</div>
-                        <div className="font-bold tp-text">{fmt(activeAnalysis.entryPrice)}</div>
-                        {activeAnalysis.entryZone && (
-                          <div className="text-[9px] tp-dim">
-                            {fmt(activeAnalysis.entryZone.low)}–{fmt(activeAnalysis.entryZone.high)}
-                          </div>
-                        )}
-                      </div>
-                      <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2">
-                        <div className="text-[9px] text-rose-400 uppercase">Stop Loss</div>
-                        <div className="font-bold tp-text">{fmt(activeAnalysis.stopLoss)}</div>
-                      </div>
-                      <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-2">
-                        <div className="text-[9px] text-sky-400 uppercase">TP1 / TP2 R:R</div>
-                        <div className="font-bold text-sky-400">
-                          {activeAnalysis.tp1RiskReward || `1:${activeAnalysis.riskRewardRatio?.toFixed(2) ?? '—'}`}
-                        </div>
-                        {activeAnalysis.tp2RiskReward && (
-                          <div className="text-[9px] text-emerald-400">TP2 {activeAnalysis.tp2RiskReward}</div>
-                        )}
-                      </div>
-                      <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2">
-                        <div className="text-[9px] text-emerald-400 uppercase">TP 1</div>
-                        <div className="font-bold tp-text">{fmt(activeAnalysis.target1)}</div>
-                      </div>
-                      <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2">
-                        <div className="text-[9px] text-emerald-400 uppercase">TP 2</div>
-                        <div className="font-bold tp-text">{fmt(activeAnalysis.target2)}</div>
-                      </div>
-                      <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2">
-                        <div className="text-[9px] text-emerald-400 uppercase">TP 3</div>
-                        <div className="font-bold tp-text">{fmt(activeAnalysis.target3)}</div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {activeAnalysis.dataQuality.warnings.length > 0 && (
-                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[10px] text-amber-400 space-y-0.5">
-                    <div className="font-semibold flex items-center gap-1">
-                      <AlertTriangle className="w-3 h-3 shrink-0" />
-                      Setup Guardrails
-                    </div>
-                    {activeAnalysis.dataQuality.warnings.map((w, idx) => (
-                      <div key={idx}>• {w}</div>
-                    ))}
-                  </div>
-                )}
-
-                <p className="text-xs tp-muted leading-relaxed">{activeAnalysis.narrative}</p>
-              </div>
 
               {/* 4. Long vs Short Candidate Comparison */}
               <div className="grid grid-cols-2 gap-2">
@@ -1099,14 +1193,14 @@ export function AiAnalysisPanel({
                     type="button"
                     onClick={onRunAnalysis}
                     disabled={loading}
-                    className="inline-flex items-center gap-1 text-sky-400 hover:underline cursor-pointer shrink-0 disabled:opacity-50"
+                    className="tp-press inline-flex items-center gap-1 text-sky-400 hover:underline cursor-pointer shrink-0 disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
                     Refresh
                   </button>
                 </div>
               </div>
-            </>
+            </div>
           )}
         </div>
       )}
@@ -1114,7 +1208,7 @@ export function AiAnalysisPanel({
       {/* Historical Matches Modal */}
       {matchesModalOpen && activeAnalysis?.similarSetupAnalysis && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-3xl max-h-[85vh] rounded-2xl border tp-border tp-surface flex flex-col shadow-2xl">
+          <div className="tp-animate-scale-in w-full max-w-3xl max-h-[85vh] rounded-2xl border tp-border tp-surface flex flex-col shadow-2xl">
             <div className="p-4 border-b tp-border flex items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold tp-text">
@@ -1203,4 +1297,4 @@ export function AiAnalysisPanel({
       )}
     </div>
   );
-}
+});

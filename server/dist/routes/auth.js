@@ -2,14 +2,13 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { config, getLiveEmailDeliveryConfig } from '../config.js';
+import { config, getLiveEmailDeliveryConfig, isWebsiteOtpPreviewEnabled } from '../config.js';
 import { db } from '../db.js';
 import { hashPassword, requireAuth, validateStrongPassword, verifyPassword, verifyVerificationToken, } from '../security.js';
 import { assessSignupRisk, canonicalizeEmail, evaluateAccountAbuseEscalation, } from '../services/abuseService.js';
-import { createUserSession, getAuthCapabilities, issueOtpChallenge, maskIdentifier, normalizeMobile, OTP_EXPIRY_SECONDS, OTP_MAX_ATTEMPTS, OTP_RESEND_COOLDOWN_SECONDS, recordSecurityAudit, retrySmsOtpChallenge, revokeAllUserSessions, revokeUserSession, verifyFirebasePhoneToken, verifyOtpChallenge, verifyOtpChallengeAsync, } from '../services/authService.js';
-import { hasMsg91WidgetTransportForTests, isMsg91EmailWidgetConfigured, retryMsg91EmailOtp, sendMsg91EmailOtp, verifyMsg91EmailOtp, } from '../services/msg91Widget.js';
+import { createUserSession, getAuthCapabilities, issueOtpChallenge, maskIdentifier, normalizeMobile, OTP_EXPIRY_SECONDS, OTP_RESEND_COOLDOWN_SECONDS, recordSecurityAudit, revealAuthorizedInAppOtp, revokeAllUserSessions, revokeUserSession, verifyOtpChallenge, verifyOtpChallengeAsync, } from '../services/authService.js';
 import { ensurePaperAccount } from '../services/paperTrading.js';
-import { matchesConfiguredOwnerEmail, matchesConfiguredOwnerPhone, resolveAndSyncUserRole, } from '../services/ownerIdentity.js';
+import { consolidateVerifiedOwnerCredential, matchesConfiguredOwnerEmail, matchesConfiguredOwnerPhone, resolveAndSyncUserRole, resolveOwnerRole, } from '../services/ownerIdentity.js';
 import { getSubscriptionSnapshot } from '../services/subscriptions.js';
 export const authRouter = Router();
 const authStrictLimiter = rateLimit({
@@ -40,6 +39,8 @@ const emailRegisterSchema = z
     .object({
     name: z.string().trim().min(2, 'Full name must be at least 2 characters').max(60),
     email: z.string().trim().email('Valid email address is required').max(120),
+    phone: z.string().trim().min(10, 'Valid 10-digit Indian phone number is required').max(20).optional(),
+    mobile: z.string().trim().min(10, 'Valid 10-digit Indian phone number is required').max(20).optional(),
     password: z.string().min(8).max(128),
     confirmPassword: z.string().min(8).max(128),
 })
@@ -54,11 +55,6 @@ const emailVerifySchema = z.object({
 const emailActivateSchema = z.object({
     email: z.string().trim().email().max(120),
     otp: z.string().trim().regex(/^\d{4,8}$/, 'OTP must be a 4 to 8 digit numeric code'),
-});
-const emailLoginVerifySchema = z.object({
-    email: z.string().trim().email().max(120),
-    otp: z.string().trim().regex(/^\d{6}$/, 'OTP must be a 6-digit numeric code'),
-    rememberMe: z.boolean().optional().default(true),
 });
 const completeEmailRegSchema = z.object({
     verificationToken: z.string().min(10),
@@ -80,6 +76,9 @@ const completeMobileRegSchema = z.object({
     verificationToken: z.string().min(10),
     name: z.string().trim().min(2).max(60),
     password: z.string().min(8).max(128).optional(),
+});
+const websiteOtpRevealSchema = z.object({
+    challengeId: z.string().trim().min(10).max(120),
 });
 const firebaseMobileSchema = z.object({
     idToken: z.string().min(20),
@@ -126,6 +125,36 @@ function parseAuthMethods(raw) {
 function mergeAuthMethods(existingRaw, additions) {
     const merged = Array.from(new Set([...parseAuthMethods(existingRaw), ...additions]));
     return JSON.stringify(merged);
+}
+function isLoginEligibleUser(row) {
+    if (!row.is_active)
+        return false;
+    if (row.email_verified || row.mobile_verified)
+        return true;
+    const methods = parseAuthMethods(row.authentication_methods);
+    return (methods.includes('in_app_otp') ||
+        methods.includes('demo_otp') ||
+        methods.includes('website_otp_preview'));
+}
+const WEBSITE_OTP_COOKIE_NAME = 'tp_inapp_otp';
+function setWebsitePreviewOtpCookie(res, issued) {
+    if (!issued.sealedInAppCookie)
+        return;
+    res.cookie(WEBSITE_OTP_COOKIE_NAME, issued.sealedInAppCookie, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: config.security.enforceHttps || process.env.NODE_ENV === 'production',
+        maxAge: issued.expiresInSeconds * 1000,
+        path: '/',
+    });
+}
+function clearWebsitePreviewOtpCookie(res) {
+    res.clearCookie(WEBSITE_OTP_COOKIE_NAME, { path: '/' });
+}
+function websitePreviewMeta(issued) {
+    return issued.previewMode
+        ? { previewMode: true, challengeId: issued.challengeId }
+        : { previewMode: false };
 }
 function setSessionCookie(res, token, rememberMe = true, ttlSeconds) {
     res.cookie('tp_session', token, {
@@ -198,17 +227,44 @@ function getReqClientMeta(req) {
 authRouter.get('/capabilities', (_req, res) => {
     res.json({ ok: true, ...getAuthCapabilities() });
 });
+// Session-bound Development/Testing Website OTP Preview reveal endpoint
+// Strictly disabled in NODE_ENV=production and requires active sealed HttpOnly cookie + challengeId
+authRouter.post('/in-app-otp/reveal', authStrictLimiter, (req, res) => {
+    if (!isWebsiteOtpPreviewEnabled()) {
+        res.status(403).json({
+            error: 'Website OTP preview mode is disabled in production authentication.',
+            code: 'PREVIEW_DISABLED_IN_PRODUCTION',
+        });
+        return;
+    }
+    const parsed = websiteOtpRevealSchema.safeParse(req.body);
+    if (!parsed.success) {
+        res.status(400).json({ error: 'Valid OTP challengeId is required.' });
+        return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+        const revealed = revealAuthorizedInAppOtp({
+            cookieToken: req.cookies?.[WEBSITE_OTP_COOKIE_NAME],
+            challengeId: parsed.data.challengeId,
+        });
+        res.json({ ok: true, ...revealed });
+    }
+    catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to reveal website OTP.';
+        const status = msg.startsWith('Forbidden')
+            ? 403
+            : msg.startsWith('Unauthorized')
+                ? 401
+                : msg.includes('expired') || msg.includes('already been used')
+                    ? 410
+                    : 400;
+        res.status(status).json({ error: msg });
+    }
+});
 // ==========================================
-// OPTION A: EMAIL & PASSWORD REGISTRATION + GMAIL SMTP / RESEND EMAIL OTP (PRIMARY)
+// OPTION A: EMAIL & PASSWORD REGISTRATION + GMAIL SMTP / RESEND OTP
 // ==========================================
-function shouldUseMsg91Widget() {
-    if (hasMsg91WidgetTransportForTests())
-        return true;
-    const emailCfg = getLiveEmailDeliveryConfig();
-    if (emailCfg.emailProvider === 'smtp' || emailCfg.resendApiKey)
-        return false;
-    return isMsg91EmailWidgetConfigured();
-}
 function getOtpDeliveryErrorStatus(msg) {
     if (msg.includes('wait') || msg.includes('Maximum OTP') || msg.toLowerCase().includes('rate limit')) {
         return 429;
@@ -217,6 +273,8 @@ function getOtpDeliveryErrorStatus(msg) {
         msg.includes('disabled on this server') ||
         msg.includes('EMAIL_FROM') ||
         msg.includes('SMTP_') ||
+        msg.includes('RESEND_API_KEY') ||
+        msg.includes('MSG91_') ||
         msg.includes('not verified') ||
         msg.includes('sandbox sender')) {
         return 503;
@@ -231,10 +289,33 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
     }
     const email = parsed.data.email.toLowerCase();
     const canonicalEmail = canonicalizeEmail(email);
+    const rawPhone = (parsed.data.phone ?? parsed.data.mobile ?? '').trim();
+    let indianPhone = null;
+    if (rawPhone) {
+        indianPhone = normalizeMobile(rawPhone, '+91');
+        if (!indianPhone || !/^\+91[6-9]\d{9}$/.test(indianPhone)) {
+            res.status(400).json({
+                error: 'Enter a valid 10-digit Indian mobile number starting with 6-9.',
+            });
+            return;
+        }
+    }
     const pwErr = validateStrongPassword(parsed.data.password);
     if (pwErr) {
         res.status(400).json({ error: pwErr });
         return;
+    }
+    if (indianPhone) {
+        const existingPhone = db
+            .prepare('SELECT id FROM users WHERE mobile = ? OR canonical_mobile = ?')
+            .get(indianPhone, indianPhone);
+        if (existingPhone && !matchesConfiguredOwnerPhone(indianPhone, true)) {
+            res.status(409).json({
+                error: 'An account with this phone number already exists. Please sign in.',
+                code: 'SIGNUP_IDENTITY_BLOCKED',
+            });
+            return;
+        }
     }
     const risk = assessSignupRisk({
         channel: 'email',
@@ -244,6 +325,27 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
     if (!risk.allowed) {
         res.status(risk.riskScore >= 85 ? 403 : 409).json({
             error: risk.blockReason || 'An account with this email already exists.',
+            code: 'SIGNUP_IDENTITY_BLOCKED',
+        });
+        return;
+    }
+    const mobileRisk = indianPhone
+        ? assessSignupRisk({
+            channel: 'mobile',
+            rawIdentifier: indianPhone,
+            ipAddress: req.ip,
+        })
+        : {
+            allowed: true,
+            riskScore: 0,
+            abuseStatus: 'CLEAR',
+            reasons: [],
+            holdFreeCredits: false,
+            blockReason: undefined,
+        };
+    if (!mobileRisk.allowed && !matchesConfiguredOwnerEmail(email, true)) {
+        res.status(mobileRisk.riskScore >= 85 ? 403 : 409).json({
+            error: mobileRisk.blockReason || 'An account with this phone number already exists.',
             code: 'SIGNUP_IDENTITY_BLOCKED',
         });
         return;
@@ -270,61 +372,41 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
         }
     }
     const passwordHash = hashPassword(parsed.data.password);
-    const useMsg91 = shouldUseMsg91Widget();
-    let reqId = null;
-    let expiresAt = new Date(nowMs + OTP_EXPIRY_SECONDS * 1000).toISOString();
-    let deliveryMode = 'MSG91_WIDGET';
+    const emailCfg = getLiveEmailDeliveryConfig();
+    let issued;
     try {
-        if (useMsg91) {
-            const sent = await sendMsg91EmailOtp(email);
-            reqId = sent.reqId;
-            recordSecurityAudit({
-                userId: null,
-                eventType: 'OTP_SENT',
-                identifierMasked: maskIdentifier('email', email),
-                ...meta,
-                success: true,
-                detail: 'Issued EMAIL OTP for REGISTER_EMAIL via MSG91_WIDGET',
-            });
-        }
-        else {
-            const issued = await issueOtpChallenge({
-                channel: 'email',
-                identifier: email,
-                purpose: 'REGISTER_EMAIL',
-                ...meta,
-            });
-            expiresAt = issued.expiresAt;
-            deliveryMode = issued.deliveryMode;
-        }
+        issued = await issueOtpChallenge({
+            channel: 'email',
+            identifier: email,
+            purpose: 'REGISTER_EMAIL',
+            ...meta,
+        });
     }
     catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to deliver verification email.';
         const status = getOtpDeliveryErrorStatus(msg);
-        recordSecurityAudit({
-            userId: null,
-            eventType: 'OTP_DELIVERY_FAILED',
-            identifierMasked: maskIdentifier('email', email),
-            ...meta,
-            success: false,
-            detail: `Email OTP send failed via ${useMsg91 ? 'MSG91_WIDGET' : getLiveEmailDeliveryConfig().emailProvider.toUpperCase()}`,
-        });
         res.status(status).json({ error: msg });
         return;
     }
+    const mergedReasons = Array.from(new Set([...risk.reasons, ...mobileRisk.reasons]));
+    const combinedRiskScore = Math.max(risk.riskScore, mobileRisk.riskScore);
+    const combinedAbuseStatus = risk.abuseStatus !== 'CLEAR' ? risk.abuseStatus : mobileRisk.abuseStatus;
+    const combinedHoldCredits = risk.holdFreeCredits || mobileRisk.holdFreeCredits ? 1 : 0;
     // Never create or activate any account in `users` before OTP verification succeeds.
     const pendingExpiresAt = new Date(nowMs + 30 * 60 * 1000).toISOString();
     db.prepare(`INSERT INTO pending_email_registrations (
-       email, canonical_email, name, password_hash, provider, msg91_req_id,
+       email, canonical_email, mobile, canonical_mobile, name, password_hash, provider, msg91_req_id,
        attempts, resend_count, last_sent_at, otp_expires_at,
        abuse_status, risk_score, risk_reasons_json, hold_free_credits, expires_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(email) DO UPDATE SET
        canonical_email = excluded.canonical_email,
+       mobile = excluded.mobile,
+       canonical_mobile = excluded.canonical_mobile,
        name = excluded.name,
        password_hash = excluded.password_hash,
        provider = excluded.provider,
-       msg91_req_id = excluded.msg91_req_id,
+       msg91_req_id = NULL,
        attempts = 0,
        resend_count = pending_email_registrations.resend_count + 1,
        last_sent_at = excluded.last_sent_at,
@@ -334,16 +416,21 @@ authRouter.post('/email/register', otpSendLimiter, async (req, res) => {
        risk_reasons_json = excluded.risk_reasons_json,
        hold_free_credits = excluded.hold_free_credits,
        expires_at = excluded.expires_at,
-       updated_at = excluded.updated_at`).run(email, canonicalEmail, parsed.data.name, passwordHash, useMsg91 ? 'msg91_widget' : getLiveEmailDeliveryConfig().emailProvider, reqId, (existingPending?.resend_count ?? 0) + 1, nowIso, expiresAt, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), risk.holdFreeCredits ? 1 : 0, pendingExpiresAt, nowIso);
+       updated_at = excluded.updated_at`).run(email, canonicalEmail, indianPhone, indianPhone, parsed.data.name, passwordHash, emailCfg.emailProvider, (existingPending?.resend_count ?? 0) + 1, nowIso, issued.expiresAt, combinedAbuseStatus, combinedRiskScore, JSON.stringify(mergedReasons), combinedHoldCredits, pendingExpiresAt, nowIso);
+    setWebsitePreviewOtpCookie(res, issued);
     res.status(201).json({
         ok: true,
         requiresVerification: true,
         email,
-        expiresAt,
-        expiresInSeconds: OTP_EXPIRY_SECONDS,
-        cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
-        deliveryMode,
-        message: 'Verification code sent successfully to your email.',
+        ...(indianPhone ? { phone: indianPhone } : {}),
+        ...websitePreviewMeta(issued),
+        expiresAt: issued.expiresAt,
+        expiresInSeconds: issued.expiresInSeconds,
+        cooldownSeconds: issued.cooldownSeconds,
+        deliveryMode: issued.deliveryMode,
+        message: issued.previewMode
+            ? 'Development OTP generated inside TradePilot website.'
+            : 'Verification code sent successfully to your email.',
     });
 });
 authRouter.post('/email/activate', authStrictLimiter, async (req, res) => {
@@ -374,77 +461,43 @@ authRouter.post('/email/activate', authStrictLimiter, async (req, res) => {
         res.status(410).json({ error: 'Pending registration expired. Please submit the registration form again.' });
         return;
     }
-    if (pending && pending.provider === 'msg91_widget') {
-        if (!pending.msg91_req_id) {
-            res.status(400).json({ error: 'Missing verification request session. Please click Resend OTP.' });
-            return;
-        }
-        if (pending.otp_expires_at && new Date(pending.otp_expires_at).getTime() <= Date.now()) {
-            res.status(400).json({ error: 'OTP has expired. Please request a new verification code.' });
-            return;
-        }
-        if (pending.attempts >= OTP_MAX_ATTEMPTS) {
-            res.status(400).json({ error: 'Too many failed OTP attempts. Please request a new verification code.' });
-            return;
-        }
-        const alreadyReplayed = db
-            .prepare('SELECT req_id FROM consumed_widget_requests WHERE req_id = ?')
-            .get(pending.msg91_req_id);
-        if (alreadyReplayed) {
-            res.status(409).json({ error: 'This OTP verification session has already been used.' });
-            return;
-        }
-        try {
-            await verifyMsg91EmailOtp(pending.msg91_req_id, parsed.data.otp);
-            recordSecurityAudit({
-                userId: null,
-                eventType: 'OTP_VERIFIED',
-                identifierMasked: maskIdentifier('email', email),
-                ...meta,
-                success: true,
-                detail: 'Verified EMAIL OTP via MSG91_WIDGET',
-            });
-        }
-        catch (err) {
-            const nextAttempts = pending.attempts + 1;
-            db.prepare('UPDATE pending_email_registrations SET attempts = ? WHERE email = ?').run(nextAttempts, email);
-            recordSecurityAudit({
-                userId: null,
-                eventType: 'OTP_FAILED',
-                identifierMasked: maskIdentifier('email', email),
-                ...meta,
-                success: false,
-                detail: `MSG91 Email OTP verification rejected (${nextAttempts}/${OTP_MAX_ATTEMPTS})`,
-            });
-            res.status(400).json({
-                error: err instanceof Error ? err.message : 'Invalid or expired OTP code.',
-            });
-            return;
-        }
+    let otpIsDemo = false;
+    try {
+        const verified = verifyOtpChallenge({
+            channel: 'email',
+            identifier: email,
+            purpose: 'REGISTER_EMAIL',
+            otp: parsed.data.otp,
+            userId: existingActive?.id ?? null,
+            ...meta,
+        });
+        otpIsDemo = verified.isDemo;
     }
-    else {
-        try {
-            verifyOtpChallenge({
-                channel: 'email',
-                identifier: email,
-                purpose: 'REGISTER_EMAIL',
-                otp: parsed.data.otp,
-                userId: existingActive?.id ?? null,
-                ...meta,
-            });
-        }
-        catch (err) {
-            res.status(400).json({ error: err instanceof Error ? err.message : 'OTP verification failed.' });
-            return;
-        }
+    catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'OTP verification failed.' });
+        return;
     }
+    const allowPreviewMode = Boolean(otpIsDemo && isWebsiteOtpPreviewEnabled());
+    if (otpIsDemo && !allowPreviewMode) {
+        res.status(403).json({ error: 'Preview OTPs cannot activate accounts in production.' });
+        return;
+    }
+    const markEmailVerified = otpIsDemo ? 0 : 1;
+    const allowOwnerEmailMatch = !otpIsDemo || allowPreviewMode;
+    const baseMethods = otpIsDemo ? ['website_otp_preview', 'email_password'] : ['email_password'];
     const now = new Date().toISOString();
     let finalUserId = existingActive?.id ?? '';
     if (existingActive) {
-        const authMethods = mergeAuthMethods(null, ['email_password']);
+        const authMethods = mergeAuthMethods(null, baseMethods);
+        const nextRole = resolveOwnerRole({
+            email,
+            canonicalEmail,
+            emailVerified: markEmailVerified,
+            allowWebsitePreview: allowPreviewMode,
+        });
         db.exec('BEGIN');
         try {
-            db.prepare('UPDATE users SET email_verified = 1, is_active = 1, authentication_methods = ?, updated_at = ? WHERE id = ?').run(authMethods, now, existingActive.id);
+            db.prepare("UPDATE users SET email_verified = MAX(email_verified, ?), is_active = 1, role = CASE WHEN ? = 'admin' THEN 'admin' ELSE role END, authentication_methods = ?, updated_at = ? WHERE id = ?").run(markEmailVerified, nextRole, authMethods, now, existingActive.id);
             ensurePaperAccount(existingActive.id);
             seedDefaultWatchlist(existingActive.id);
             db.exec('COMMIT');
@@ -463,33 +516,61 @@ authRouter.post('/email/activate', authStrictLimiter, async (req, res) => {
             res.status(409).json({ error: 'An account with this email already exists.' });
             return;
         }
-        const role = matchesConfiguredOwnerEmail(email, true) || matchesConfiguredOwnerEmail(canonicalEmail, true)
-            ? 'admin'
-            : 'user';
-        const initialFreeCredits = pending.hold_free_credits ? 0 : 10;
-        finalUserId = crypto.randomUUID();
-        db.exec('BEGIN IMMEDIATE');
-        try {
-            if (pending.msg91_req_id) {
-                db.prepare('INSERT INTO consumed_widget_requests (req_id, email, consumed_at) VALUES (?, ?, ?)').run(pending.msg91_req_id, pending.email, now);
-            }
-            db.prepare(`INSERT INTO users (
-           id, email, canonical_email, name, password_hash, role,
-           email_verified, mobile_verified, authentication_methods, is_active,
-           abuse_status, risk_score, risk_reasons_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, '["email_password"]', 1, ?, ?, ?, ?, ?)`).run(finalUserId, pending.email, pending.canonical_email, pending.name, pending.password_hash, role, pending.abuse_status, pending.risk_score, pending.risk_reasons_json, now, now);
-            db.prepare(`INSERT INTO subscriptions (
-           user_id, plan_id, status, billing_cycle, is_simulated_billing,
-           free_credits_total, free_credits_used, updated_at
-         ) VALUES (?, 'free', 'active', 'free', 0, ?, 0, ?)`).run(finalUserId, initialFreeCredits, now);
+        // Check if an existing owner account exists (e.g. phone-first owner) -> consolidate into ONE admin account
+        const consolidatedId = allowOwnerEmailMatch
+            ? consolidateVerifiedOwnerCredential({
+                verifiedEmail: email,
+                verifiedCanonicalEmail: canonicalEmail,
+                passwordHash: pending.password_hash,
+                authMethods: baseMethods,
+                allowDevPreview: otpIsDemo,
+            })
+            : null;
+        if (consolidatedId) {
+            finalUserId = consolidatedId;
             ensurePaperAccount(finalUserId);
             seedDefaultWatchlist(finalUserId);
             db.prepare('DELETE FROM pending_email_registrations WHERE email = ?').run(email);
-            db.exec('COMMIT');
         }
-        catch (err) {
-            db.exec('ROLLBACK');
-            throw err;
+        else {
+            if (pending.mobile) {
+                const mobileCollision = db
+                    .prepare('SELECT id FROM users WHERE mobile = ? OR canonical_mobile = ?')
+                    .get(pending.mobile, pending.canonical_mobile || pending.mobile);
+                if (mobileCollision) {
+                    db.prepare('DELETE FROM pending_email_registrations WHERE email = ?').run(email);
+                    res.status(409).json({ error: 'An account with this phone number already exists.' });
+                    return;
+                }
+            }
+            const role = resolveOwnerRole({
+                email: pending.email,
+                canonicalEmail: pending.canonical_email,
+                emailVerified: markEmailVerified,
+                allowWebsitePreview: allowPreviewMode,
+            });
+            const initialFreeCredits = pending.hold_free_credits ? 0 : 10;
+            finalUserId = crypto.randomUUID();
+            db.exec('BEGIN IMMEDIATE');
+            try {
+                db.prepare(`INSERT INTO users (
+             id, email, canonical_email, mobile, canonical_mobile, name, password_hash, role,
+             email_verified, mobile_verified, authentication_methods, is_active,
+             abuse_status, risk_score, risk_reasons_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?)`).run(finalUserId, pending.email, pending.canonical_email, pending.mobile ?? null, pending.canonical_mobile ?? null, pending.name, pending.password_hash, role, markEmailVerified, JSON.stringify(baseMethods), pending.abuse_status, pending.risk_score, pending.risk_reasons_json, now, now);
+                db.prepare(`INSERT INTO subscriptions (
+             user_id, plan_id, status, billing_cycle, is_simulated_billing,
+             free_credits_total, free_credits_used, updated_at
+           ) VALUES (?, 'free', 'active', 'free', 0, ?, 0, ?)`).run(finalUserId, initialFreeCredits, now);
+                ensurePaperAccount(finalUserId);
+                seedDefaultWatchlist(finalUserId);
+                db.prepare('DELETE FROM pending_email_registrations WHERE email = ?').run(email);
+                db.exec('COMMIT');
+            }
+            catch (err) {
+                db.exec('ROLLBACK');
+                throw err;
+            }
         }
     }
     const effectiveRole = resolveAndSyncUserRole(finalUserId);
@@ -502,12 +583,15 @@ authRouter.post('/email/activate', authStrictLimiter, async (req, res) => {
     });
     recordSecurityAudit({
         userId: finalUserId,
-        eventType: 'REGISTER_EMAIL',
+        eventType: otpIsDemo ? 'REGISTER_EMAIL_WEBSITE_PREVIEW' : 'REGISTER_EMAIL',
         identifierMasked: maskIdentifier('email', email),
         ...meta,
         success: true,
-        detail: 'Email OTP verified and account created/activated',
+        detail: otpIsDemo
+            ? 'Website preview OTP verified in non-production mode and account created'
+            : 'Email OTP verified and account created/activated',
     });
+    clearWebsitePreviewOtpCookie(res);
     setSessionCookie(res, token, true, ttlSeconds);
     res.json({ ok: true, user: getUserProfile(finalUserId), token });
 });
@@ -527,64 +611,13 @@ authRouter.post('/email/resend-otp', otpSendLimiter, async (req, res) => {
         return;
     }
     const pending = db
-        .prepare('SELECT email, provider, msg91_req_id, resend_count, last_sent_at FROM pending_email_registrations WHERE email = ?')
+        .prepare('SELECT email, resend_count, last_sent_at FROM pending_email_registrations WHERE email = ?')
         .get(email);
     if (!row && !pending) {
         res.status(404).json({ error: 'No pending registration found for this email.' });
         return;
     }
     const meta = getReqClientMeta(req);
-    if (pending && pending.provider === 'msg91_widget') {
-        const nowMs = Date.now();
-        if (pending.last_sent_at) {
-            const elapsedSec = (nowMs - new Date(pending.last_sent_at).getTime()) / 1000;
-            if (elapsedSec < OTP_RESEND_COOLDOWN_SECONDS) {
-                res.status(429).json({
-                    error: `Please wait ${Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - elapsedSec)}s before requesting another OTP.`,
-                });
-                return;
-            }
-        }
-        if (pending.resend_count >= 6 &&
-            pending.last_sent_at &&
-            new Date(pending.last_sent_at).getTime() >= nowMs - 60 * 60 * 1000) {
-            res.status(429).json({ error: 'Maximum OTP requests per hour reached. Please try again later.' });
-            return;
-        }
-        try {
-            const result = pending.msg91_req_id
-                ? await retryMsg91EmailOtp(pending.msg91_req_id)
-                : await sendMsg91EmailOtp(email);
-            const nowIso = new Date(nowMs).toISOString();
-            const expiresAt = new Date(nowMs + OTP_EXPIRY_SECONDS * 1000).toISOString();
-            db.prepare(`UPDATE pending_email_registrations
-         SET msg91_req_id = ?, attempts = 0, resend_count = resend_count + 1,
-             last_sent_at = ?, otp_expires_at = ?, updated_at = ?
-         WHERE email = ?`).run(result.reqId, nowIso, expiresAt, nowIso, email);
-            recordSecurityAudit({
-                userId: null,
-                eventType: 'OTP_SENT',
-                identifierMasked: maskIdentifier('email', email),
-                ...meta,
-                success: true,
-                detail: 'Resent EMAIL OTP for REGISTER_EMAIL via MSG91_WIDGET',
-            });
-            res.json({
-                ok: true,
-                expiresAt,
-                expiresInSeconds: OTP_EXPIRY_SECONDS,
-                cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
-                deliveryMode: 'MSG91_WIDGET',
-                message: 'Verification code sent successfully to your email.',
-            });
-            return;
-        }
-        catch (err) {
-            const msg = err instanceof Error ? err.message : 'Unable to resend OTP via MSG91.';
-            res.status(502).json({ error: msg });
-            return;
-        }
-    }
     try {
         const issued = await issueOtpChallenge({
             channel: 'email',
@@ -593,13 +626,24 @@ authRouter.post('/email/resend-otp', otpSendLimiter, async (req, res) => {
             userId: row?.id ?? null,
             ...meta,
         });
+        if (pending) {
+            const nowIso = new Date().toISOString();
+            db.prepare(`UPDATE pending_email_registrations
+         SET attempts = 0, resend_count = resend_count + 1,
+             last_sent_at = ?, otp_expires_at = ?, updated_at = ?
+         WHERE email = ?`).run(nowIso, issued.expiresAt, nowIso, email);
+        }
+        setWebsitePreviewOtpCookie(res, issued);
         res.json({
             ok: true,
+            ...websitePreviewMeta(issued),
             expiresAt: issued.expiresAt,
             expiresInSeconds: issued.expiresInSeconds,
             cooldownSeconds: issued.cooldownSeconds,
             deliveryMode: issued.deliveryMode,
-            message: 'Verification code sent successfully to your email.',
+            message: issued.previewMode
+                ? 'New development OTP generated inside TradePilot website.'
+                : 'Verification code sent successfully to your email.',
         });
     }
     catch (err) {
@@ -634,13 +678,17 @@ authRouter.post('/email/send-otp', otpSendLimiter, async (req, res) => {
             purpose: 'REGISTER_EMAIL',
             ...meta,
         });
+        setWebsitePreviewOtpCookie(res, issued);
         res.json({
             ok: true,
+            ...websitePreviewMeta(issued),
             expiresAt: issued.expiresAt,
             expiresInSeconds: issued.expiresInSeconds,
             cooldownSeconds: issued.cooldownSeconds,
             deliveryMode: issued.deliveryMode,
-            message: 'Verification OTP sent to your email address.',
+            message: issued.previewMode
+                ? 'Development OTP generated inside TradePilot website.'
+                : 'Verification OTP sent to your email address.',
         });
     }
     catch (err) {
@@ -698,20 +746,63 @@ authRouter.post('/email/complete-register', registerCompleteLimiter, (req, res) 
         });
         return;
     }
-    const role = matchesConfiguredOwnerEmail(email, true) || matchesConfiguredOwnerEmail(canonicalEmail, true)
-        ? 'admin'
-        : 'user';
+    const isDemo = Boolean(vToken.isDemo);
+    const allowPreviewMode = Boolean(isDemo && isWebsiteOtpPreviewEnabled());
+    if (isDemo && !allowPreviewMode) {
+        res.status(403).json({ error: 'Preview tokens cannot complete registration in production.' });
+        return;
+    }
+    const meta = getReqClientMeta(req);
+    const passwordHash = hashPassword(parsed.data.password);
+    const authMethods = isDemo ? ['website_otp_preview', 'email_password'] : ['email_password'];
+    const consolidatedOwnerId = !isDemo || allowPreviewMode
+        ? consolidateVerifiedOwnerCredential({
+            verifiedEmail: email,
+            verifiedCanonicalEmail: canonicalEmail,
+            passwordHash,
+            authMethods,
+            allowDevPreview: isDemo,
+        })
+        : null;
+    if (consolidatedOwnerId) {
+        ensurePaperAccount(consolidatedOwnerId);
+        seedDefaultWatchlist(consolidatedOwnerId);
+        const effectiveRole = resolveAndSyncUserRole(consolidatedOwnerId);
+        const { token } = createUserSession({
+            userId: consolidatedOwnerId,
+            emailOrMobile: email,
+            role: effectiveRole,
+            ...meta,
+        });
+        recordSecurityAudit({
+            userId: consolidatedOwnerId,
+            eventType: 'REGISTER_EMAIL_CONSOLIDATED_ADMIN',
+            identifierMasked: maskIdentifier('email', email),
+            ...meta,
+            success: true,
+            detail: 'Verified owner email linked to existing owner admin account without duplicate creation',
+        });
+        clearWebsitePreviewOtpCookie(res);
+        setSessionCookie(res, token);
+        res.status(201).json({ user: getUserProfile(consolidatedOwnerId), token });
+        return;
+    }
+    const role = resolveOwnerRole({
+        email,
+        canonicalEmail,
+        emailVerified: isDemo ? 0 : 1,
+        allowWebsitePreview: allowPreviewMode,
+    });
     const initialFreeCredits = risk.holdFreeCredits ? 0 : 10;
     const userId = crypto.randomUUID();
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(parsed.data.password);
     db.exec('BEGIN');
     try {
         db.prepare(`INSERT INTO users (
          id, email, canonical_email, name, password_hash, role,
          email_verified, mobile_verified, authentication_methods, is_active,
          abuse_status, risk_score, risk_reasons_json, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, '["email_password"]', 1, ?, ?, ?, ?, ?)`).run(userId, email, canonicalEmail, parsed.data.name, passwordHash, role, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?)`).run(userId, email, canonicalEmail, parsed.data.name, passwordHash, role, isDemo ? 0 : 1, JSON.stringify(authMethods), risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
         db.prepare(`INSERT INTO subscriptions (
          user_id, plan_id, status, billing_cycle, is_simulated_billing,
          free_credits_total, free_credits_used, updated_at
@@ -724,7 +815,6 @@ authRouter.post('/email/complete-register', registerCompleteLimiter, (req, res) 
         db.exec('ROLLBACK');
         throw err;
     }
-    const meta = getReqClientMeta(req);
     const { token } = createUserSession({
         userId,
         emailOrMobile: email,
@@ -742,99 +832,12 @@ authRouter.post('/email/complete-register', registerCompleteLimiter, (req, res) 
     setSessionCookie(res, token);
     res.status(201).json({ user: getUserProfile(userId), token });
 });
-// Optional Firebase Phone Authentication Token Verification Endpoint
-authRouter.post('/mobile/firebase-verify', authStrictLimiter, async (req, res) => {
-    const parsed = firebaseMobileSchema.safeParse(req.body);
-    if (!parsed.success) {
-        res.status(400).json({ error: 'Valid Firebase phone verification ID token is required.' });
-        return;
-    }
-    const meta = getReqClientMeta(req);
-    let verifiedPhone;
-    try {
-        const fb = await verifyFirebasePhoneToken(parsed.data.idToken);
-        const norm = normalizeMobile(fb.phoneNumber);
-        if (!norm) {
-            res.status(400).json({ error: 'Verified Firebase phone number format is unsupported.' });
-            return;
-        }
-        verifiedPhone = norm;
-    }
-    catch (err) {
-        res.status(401).json({ error: err instanceof Error ? err.message : 'Firebase phone check failed.' });
-        return;
-    }
-    const existing = db
-        .prepare('SELECT id, role, is_active, mobile_verified, locked_until FROM users WHERE mobile = ? OR canonical_mobile = ?')
-        .get(verifiedPhone, verifiedPhone);
-    if (parsed.data.purpose === 'REGISTER_MOBILE' && existing) {
-        res.status(409).json({ error: 'This mobile number is already registered. Please sign in.' });
-        return;
-    }
-    if (existing) {
-        if (!existing.is_active) {
-            res.status(403).json({ error: 'Account is inactive or suspended.' });
-            return;
-        }
-        ensurePaperAccount(existing.id);
-        const role = resolveAndSyncUserRole(existing.id);
-        const { token, ttlSeconds } = createUserSession({
-            userId: existing.id,
-            emailOrMobile: verifiedPhone,
-            role,
-            ...meta,
-        });
-        recordSecurityAudit({
-            userId: existing.id,
-            eventType: 'LOGIN_MOBILE_FIREBASE',
-            identifierMasked: maskIdentifier('mobile', verifiedPhone),
-            ...meta,
-            success: true,
-            detail: 'Authenticated via Firebase Phone OTP verification',
-        });
-        setSessionCookie(res, token, true, ttlSeconds);
-        res.json({ ok: true, user: getUserProfile(existing.id), token });
-        return;
-    }
-    if (!parsed.data.name) {
-        res.status(400).json({ error: 'Full name is required to complete mobile registration.' });
-        return;
-    }
-    const risk = assessSignupRisk({ channel: 'mobile', rawIdentifier: verifiedPhone, ipAddress: req.ip });
-    if (!risk.allowed) {
-        res.status(409).json({ error: risk.blockReason || 'Mobile registration blocked.' });
-        return;
-    }
-    const role = matchesConfiguredOwnerPhone(verifiedPhone, true) ? 'admin' : 'user';
-    const userId = crypto.randomUUID();
-    const now = new Date().toISOString();
-    db.exec('BEGIN');
-    try {
-        db.prepare(`INSERT INTO users (
-         id, mobile, canonical_mobile, name, role,
-         email_verified, mobile_verified, authentication_methods, is_active,
-         abuse_status, risk_score, risk_reasons_json, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 0, 1, '["mobile_otp"]', 1, ?, ?, ?, ?, ?)`).run(userId, verifiedPhone, verifiedPhone, parsed.data.name, role, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
-        db.prepare(`INSERT INTO subscriptions (
-         user_id, plan_id, status, billing_cycle, is_simulated_billing,
-         free_credits_total, free_credits_used, updated_at
-       ) VALUES (?, 'free', 'active', 'free', 0, ?, 0, ?)`).run(userId, risk.holdFreeCredits ? 0 : 10, now);
-        ensurePaperAccount(userId);
-        seedDefaultWatchlist(userId);
-        db.exec('COMMIT');
-    }
-    catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-    }
-    const { token, ttlSeconds } = createUserSession({
-        userId,
-        emailOrMobile: verifiedPhone,
-        role,
-        ...meta,
+// Legacy external Firebase Phone endpoint removed in favor of self-contained In-App OTP
+authRouter.post('/mobile/firebase-verify', authStrictLimiter, (_req, res) => {
+    res.status(503).json({
+        error: 'External Firebase Phone verification is disabled. Use In-App OTP authentication.',
+        code: 'EXTERNAL_PROVIDER_REMOVED',
     });
-    setSessionCookie(res, token, true, ttlSeconds);
-    res.status(201).json({ ok: true, user: getUserProfile(userId), token });
 });
 // ==========================================
 // OPTION B: MOBILE OTP REGISTRATION & LOGIN
@@ -896,14 +899,18 @@ authRouter.post('/mobile/send-otp', otpSendLimiter, async (req, res) => {
             userId: existing?.id ?? null,
             ...meta,
         });
+        setWebsitePreviewOtpCookie(res, issued);
         res.json({
             ok: true,
             mobile,
+            ...websitePreviewMeta(issued),
             expiresAt: issued.expiresAt,
             expiresInSeconds: issued.expiresInSeconds,
             cooldownSeconds: issued.cooldownSeconds,
             deliveryMode: issued.deliveryMode,
-            message: `SMS OTP sent via ${issued.deliveryMode}.`,
+            message: issued.previewMode
+                ? 'Development OTP generated inside TradePilot website.'
+                : `SMS OTP sent via ${issued.deliveryMode}.`,
         });
     }
     catch (err) {
@@ -945,20 +952,25 @@ authRouter.post('/mobile/resend-otp', otpSendLimiter, async (req, res) => {
     }
     try {
         const meta = getReqClientMeta(req);
-        const retried = await retrySmsOtpChallenge({
-            mobile,
+        const retried = await issueOtpChallenge({
+            channel: 'mobile',
+            identifier: mobile,
             purpose: parsed.data.purpose,
             userId: existing?.id ?? null,
             ...meta,
         });
+        setWebsitePreviewOtpCookie(res, retried);
         res.json({
             ok: true,
             mobile,
+            ...websitePreviewMeta(retried),
             expiresAt: retried.expiresAt,
             expiresInSeconds: retried.expiresInSeconds,
             cooldownSeconds: retried.cooldownSeconds,
             deliveryMode: retried.deliveryMode,
-            message: `SMS OTP resent via ${retried.deliveryMode}.`,
+            message: retried.previewMode
+                ? 'New development OTP generated inside TradePilot website.'
+                : `SMS OTP resent via ${retried.deliveryMode}.`,
         });
     }
     catch (err) {
@@ -1002,6 +1014,12 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
             userId: existing?.id ?? null,
             ...meta,
         });
+        const allowPreviewMode = Boolean(isDemo && isWebsiteOtpPreviewEnabled());
+        if (isDemo && !allowPreviewMode) {
+            res.status(403).json({ error: 'Preview OTPs cannot authenticate accounts in production.' });
+            return;
+        }
+        const allowOwnerPhoneMatch = !isDemo || allowPreviewMode;
         if (parsed.data.purpose === 'LOGIN_MOBILE') {
             if (existing) {
                 if (!existing.is_active) {
@@ -1012,12 +1030,22 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
                     res.status(423).json({ error: 'Account temporarily locked due to failed attempts.' });
                     return;
                 }
-                // Demo OTPs must NEVER grant mobile_verified=1 status
+                const existingAuthMethods = db
+                    .prepare('SELECT authentication_methods FROM users WHERE id = ?')
+                    .get(existing.id);
+                const mergedMobileMethods = mergeAuthMethods(existingAuthMethods?.authentication_methods, isDemo ? ['website_otp_preview'] : ['mobile_otp']);
+                const nextMobileRole = resolveOwnerRole({
+                    mobile,
+                    canonicalMobile: mobile,
+                    mobileVerified: isDemo ? 0 : 1,
+                    existingRole: existing.role,
+                    allowWebsitePreview: allowPreviewMode,
+                });
                 if (!isDemo) {
-                    db.prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL, mobile_verified = 1, updated_at = ? WHERE id = ?').run(new Date().toISOString(), existing.id);
+                    db.prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, mobile_verified = 1, role = CASE WHEN ? = 'admin' THEN 'admin' ELSE role END, authentication_methods = ?, updated_at = ? WHERE id = ?").run(nextMobileRole, mergedMobileMethods, new Date().toISOString(), existing.id);
                 }
                 else {
-                    db.prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?').run(new Date().toISOString(), existing.id);
+                    db.prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, role = CASE WHEN ? = 'admin' THEN 'admin' ELSE role END, authentication_methods = ?, updated_at = ? WHERE id = ?").run(nextMobileRole, mergedMobileMethods, new Date().toISOString(), existing.id);
                 }
                 ensurePaperAccount(existing.id);
                 const effectiveRole = resolveAndSyncUserRole(existing.id);
@@ -1029,12 +1057,15 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
                 });
                 recordSecurityAudit({
                     userId: existing.id,
-                    eventType: isDemo ? 'LOGIN_MOBILE_DEMO_OTP' : 'LOGIN_MOBILE_OTP',
+                    eventType: isDemo ? 'LOGIN_MOBILE_WEBSITE_PREVIEW' : 'LOGIN_MOBILE_OTP',
                     identifierMasked: maskIdentifier('mobile', mobile),
                     ...meta,
                     success: true,
-                    detail: isDemo ? 'Development Demo OTP login succeeded (mobile remains unverified)' : 'Mobile OTP login succeeded',
+                    detail: isDemo
+                        ? 'Website preview mobile OTP login succeeded (dev/test mode)'
+                        : 'Mobile OTP login succeeded',
                 });
+                clearWebsitePreviewOtpCookie(res);
                 setSessionCookie(res, token);
                 res.json({
                     ok: true,
@@ -1045,7 +1076,7 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
                 });
                 return;
             }
-            // New mobile number: create USER account atomically; demo OTP leaves mobile_verified = 0
+            // New mobile number: consolidate if owner phone matches existing owner admin account, else create single ADMIN/USER
             const risk = assessSignupRisk({
                 channel: 'mobile',
                 rawIdentifier: mobile,
@@ -1055,9 +1086,53 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
                 res.status(409).json({ error: risk.blockReason || 'Mobile number already registered.' });
                 return;
             }
+            if (allowOwnerPhoneMatch && matchesConfiguredOwnerPhone(mobile, true)) {
+                const consolidatedOwnerId = consolidateVerifiedOwnerCredential({
+                    verifiedMobile: mobile,
+                    authMethods: isDemo ? ['website_otp_preview'] : ['mobile_otp'],
+                    allowDevPreview: isDemo,
+                });
+                if (consolidatedOwnerId) {
+                    ensurePaperAccount(consolidatedOwnerId);
+                    seedDefaultWatchlist(consolidatedOwnerId);
+                    const effectiveRole = resolveAndSyncUserRole(consolidatedOwnerId);
+                    const { token } = createUserSession({
+                        userId: consolidatedOwnerId,
+                        emailOrMobile: mobile,
+                        role: effectiveRole,
+                        ...meta,
+                    });
+                    recordSecurityAudit({
+                        userId: consolidatedOwnerId,
+                        eventType: isDemo
+                            ? 'LOGIN_MOBILE_CONSOLIDATED_PREVIEW_ADMIN'
+                            : 'LOGIN_MOBILE_CONSOLIDATED_ADMIN',
+                        identifierMasked: maskIdentifier('mobile', mobile),
+                        ...meta,
+                        success: true,
+                        detail: 'Owner mobile consolidated into existing owner admin account',
+                    });
+                    clearWebsitePreviewOtpCookie(res);
+                    setSessionCookie(res, token);
+                    res.json({
+                        ok: true,
+                        user: getUserProfile(consolidatedOwnerId),
+                        token,
+                        isNewAccount: false,
+                        demoMode: isDemo,
+                    });
+                    return;
+                }
+            }
             const newUserId = crypto.randomUUID();
             const now = new Date().toISOString();
             const initialFreeCredits = risk.holdFreeCredits ? 0 : 10;
+            const mobileLoginRole = resolveOwnerRole({
+                mobile,
+                canonicalMobile: mobile,
+                mobileVerified: isDemo ? 0 : 1,
+                allowWebsitePreview: allowPreviewMode,
+            });
             db.exec('BEGIN IMMEDIATE');
             try {
                 const dup = db
@@ -1072,7 +1147,7 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
              id, mobile, canonical_mobile, name, password_hash, role,
              email_verified, mobile_verified, authentication_methods, is_active,
              abuse_status, risk_score, risk_reasons_json, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, NULL, 'user', 0, ?, ?, 1, ?, ?, ?, ?, ?)`).run(newUserId, mobile, mobile, `Trader ${mobile.slice(-4)}`, isDemo ? 0 : 1, JSON.stringify([isDemo ? 'mobile_demo_otp' : 'mobile_otp']), risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
+           ) VALUES (?, ?, ?, ?, NULL, ?, 0, ?, ?, 1, ?, ?, ?, ?, ?)`).run(newUserId, mobile, mobile, `Trader ${mobile.slice(-4)}`, mobileLoginRole, isDemo ? 0 : 1, JSON.stringify([isDemo ? 'website_otp_preview' : 'mobile_otp']), risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
                 db.prepare(`INSERT INTO subscriptions (
              user_id, plan_id, status, billing_cycle, is_simulated_billing,
              free_credits_total, free_credits_used, updated_at
@@ -1088,19 +1163,20 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
             const { token } = createUserSession({
                 userId: newUserId,
                 emailOrMobile: mobile,
-                role: 'user',
+                role: mobileLoginRole,
                 ...meta,
             });
             recordSecurityAudit({
                 userId: newUserId,
-                eventType: isDemo ? 'REGISTER_MOBILE_DEMO_OTP' : 'REGISTER_MOBILE',
+                eventType: isDemo ? 'REGISTER_MOBILE_WEBSITE_PREVIEW' : 'REGISTER_MOBILE',
                 identifierMasked: maskIdentifier('mobile', mobile),
                 ...meta,
                 success: true,
                 detail: isDemo
-                    ? 'New USER account created via Development Demo OTP (mobile_verified=0)'
-                    : 'New USER account created and logged in via verified mobile OTP',
+                    ? `New ${mobileLoginRole.toUpperCase()} account created via Website OTP Preview (mobile_verified=0)`
+                    : `New ${mobileLoginRole.toUpperCase()} account created and logged in via verified mobile OTP`,
             });
+            clearWebsitePreviewOtpCookie(res);
             setSessionCookie(res, token);
             res.status(201).json({
                 ok: true,
@@ -1111,6 +1187,7 @@ authRouter.post('/mobile/verify-otp', authStrictLimiter, async (req, res) => {
             });
             return;
         }
+        clearWebsitePreviewOtpCookie(res);
         res.json({ ok: true, verificationToken, mobile, demoMode: isDemo });
     }
     catch (err) {
@@ -1147,9 +1224,53 @@ authRouter.post('/mobile/complete-register', registerCompleteLimiter, (req, res)
         res.status(409).json({ error: risk.blockReason || 'Mobile number already registered.' });
         return;
     }
-    // Mobile registration never grants admin privileges; existing admins retain role on login
     const isDemo = Boolean(vToken.isDemo);
-    const mobileRole = 'user';
+    const allowPreviewMode = Boolean(isDemo && isWebsiteOtpPreviewEnabled());
+    if (isDemo && !allowPreviewMode) {
+        res.status(403).json({ error: 'Preview tokens cannot complete registration in production.' });
+        return;
+    }
+    const allowOwnerPhoneMatch = !isDemo || allowPreviewMode;
+    const meta = getReqClientMeta(req);
+    if (allowOwnerPhoneMatch && matchesConfiguredOwnerPhone(mobile, true)) {
+        const consolidatedOwnerId = consolidateVerifiedOwnerCredential({
+            verifiedMobile: mobile,
+            passwordHash,
+            authMethods: passwordHash
+                ? [isDemo ? 'website_otp_preview' : 'mobile_otp', 'password']
+                : [isDemo ? 'website_otp_preview' : 'mobile_otp'],
+            allowDevPreview: isDemo,
+        });
+        if (consolidatedOwnerId) {
+            ensurePaperAccount(consolidatedOwnerId);
+            seedDefaultWatchlist(consolidatedOwnerId);
+            const effectiveRole = resolveAndSyncUserRole(consolidatedOwnerId);
+            const { token } = createUserSession({
+                userId: consolidatedOwnerId,
+                emailOrMobile: mobile,
+                role: effectiveRole,
+                ...meta,
+            });
+            recordSecurityAudit({
+                userId: consolidatedOwnerId,
+                eventType: 'REGISTER_MOBILE_CONSOLIDATED_ADMIN',
+                identifierMasked: maskIdentifier('mobile', mobile),
+                ...meta,
+                success: true,
+                detail: 'Owner mobile linked to existing owner admin account without duplicate creation',
+            });
+            setSessionCookie(res, token);
+            res.status(201).json({ user: getUserProfile(consolidatedOwnerId), token });
+            return;
+        }
+    }
+    // Assign ADMIN when owner phone matches configured ADMIN_PHONE in verified or allowed preview mode; all others get USER
+    const mobileRole = resolveOwnerRole({
+        mobile,
+        canonicalMobile: mobile,
+        mobileVerified: isDemo ? 0 : 1,
+        allowWebsitePreview: allowPreviewMode,
+    });
     const initialFreeCredits = risk.holdFreeCredits ? 0 : 10;
     const userId = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -1168,8 +1289,8 @@ authRouter.post('/mobile/complete-register', registerCompleteLimiter, (req, res)
          email_verified, mobile_verified, authentication_methods, is_active,
          abuse_status, risk_score, risk_reasons_json, created_at, updated_at
        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?, ?, ?, ?)`).run(userId, mobile, mobile, parsed.data.name, passwordHash, mobileRole, isDemo ? 0 : 1, JSON.stringify(passwordHash
-            ? [isDemo ? 'mobile_demo_otp' : 'mobile_otp', 'password']
-            : [isDemo ? 'mobile_demo_otp' : 'mobile_otp']), risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
+            ? [isDemo ? 'website_otp_preview' : 'mobile_otp', 'password']
+            : [isDemo ? 'website_otp_preview' : 'mobile_otp']), risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
         db.prepare(`INSERT INTO subscriptions (
          user_id, plan_id, status, billing_cycle, is_simulated_billing,
          free_credits_total, free_credits_used, updated_at
@@ -1182,7 +1303,6 @@ authRouter.post('/mobile/complete-register', registerCompleteLimiter, (req, res)
         db.exec('ROLLBACK');
         throw err;
     }
-    const meta = getReqClientMeta(req);
     const { token } = createUserSession({
         userId,
         emailOrMobile: mobile,
@@ -1202,99 +1322,12 @@ authRouter.post('/mobile/complete-register', registerCompleteLimiter, (req, res)
     setSessionCookie(res, token);
     res.status(201).json({ user: getUserProfile(userId), token });
 });
-// Optional Firebase Phone Authentication Token Verification Endpoint
-authRouter.post('/mobile/firebase-verify', authStrictLimiter, async (req, res) => {
-    const parsed = firebaseMobileSchema.safeParse(req.body);
-    if (!parsed.success) {
-        res.status(400).json({ error: 'Valid Firebase phone verification ID token is required.' });
-        return;
-    }
-    const meta = getReqClientMeta(req);
-    let verifiedPhone;
-    try {
-        const fb = await verifyFirebasePhoneToken(parsed.data.idToken);
-        const norm = normalizeMobile(fb.phoneNumber);
-        if (!norm) {
-            res.status(400).json({ error: 'Verified Firebase phone number format is unsupported.' });
-            return;
-        }
-        verifiedPhone = norm;
-    }
-    catch (err) {
-        res.status(401).json({ error: err instanceof Error ? err.message : 'Firebase phone check failed.' });
-        return;
-    }
-    const existing = db
-        .prepare('SELECT id, role, is_active, mobile_verified, locked_until FROM users WHERE mobile = ? OR canonical_mobile = ?')
-        .get(verifiedPhone, verifiedPhone);
-    if (parsed.data.purpose === 'REGISTER_MOBILE' && existing) {
-        res.status(409).json({ error: 'This mobile number is already registered. Please sign in.' });
-        return;
-    }
-    if (existing) {
-        if (!existing.is_active) {
-            res.status(403).json({ error: 'Account is inactive or suspended.' });
-            return;
-        }
-        ensurePaperAccount(existing.id);
-        const role = resolveAndSyncUserRole(existing.id);
-        const { token, ttlSeconds } = createUserSession({
-            userId: existing.id,
-            emailOrMobile: verifiedPhone,
-            role,
-            ...meta,
-        });
-        recordSecurityAudit({
-            userId: existing.id,
-            eventType: 'LOGIN_MOBILE_FIREBASE',
-            identifierMasked: maskIdentifier('mobile', verifiedPhone),
-            ...meta,
-            success: true,
-            detail: 'Authenticated via Firebase Phone OTP verification',
-        });
-        setSessionCookie(res, token, true, ttlSeconds);
-        res.json({ ok: true, user: getUserProfile(existing.id), token });
-        return;
-    }
-    if (!parsed.data.name) {
-        res.status(400).json({ error: 'Full name is required to complete mobile registration.' });
-        return;
-    }
-    const risk = assessSignupRisk({ channel: 'mobile', rawIdentifier: verifiedPhone, ipAddress: req.ip });
-    if (!risk.allowed) {
-        res.status(409).json({ error: risk.blockReason || 'Mobile registration blocked.' });
-        return;
-    }
-    const role = matchesConfiguredOwnerPhone(verifiedPhone, true) ? 'admin' : 'user';
-    const userId = crypto.randomUUID();
-    const now = new Date().toISOString();
-    db.exec('BEGIN');
-    try {
-        db.prepare(`INSERT INTO users (
-         id, mobile, canonical_mobile, name, role,
-         email_verified, mobile_verified, authentication_methods, is_active,
-         abuse_status, risk_score, risk_reasons_json, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 0, 1, '["mobile_otp"]', 1, ?, ?, ?, ?, ?)`).run(userId, verifiedPhone, verifiedPhone, parsed.data.name, role, risk.abuseStatus, risk.riskScore, JSON.stringify(risk.reasons), now, now);
-        db.prepare(`INSERT INTO subscriptions (
-         user_id, plan_id, status, billing_cycle, is_simulated_billing,
-         free_credits_total, free_credits_used, updated_at
-       ) VALUES (?, 'free', 'active', 'free', 0, ?, 0, ?)`).run(userId, risk.holdFreeCredits ? 0 : 10, now);
-        ensurePaperAccount(userId);
-        seedDefaultWatchlist(userId);
-        db.exec('COMMIT');
-    }
-    catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-    }
-    const { token, ttlSeconds } = createUserSession({
-        userId,
-        emailOrMobile: verifiedPhone,
-        role,
-        ...meta,
+// Legacy external Firebase Phone endpoint removed in favor of self-contained In-App OTP
+authRouter.post('/mobile/firebase-verify', authStrictLimiter, (_req, res) => {
+    res.status(503).json({
+        error: 'External Firebase Phone verification is disabled. Use In-App OTP authentication.',
+        code: 'EXTERNAL_PROVIDER_REMOVED',
     });
-    setSessionCookie(res, token, true, ttlSeconds);
-    res.status(201).json({ ok: true, user: getUserProfile(userId), token });
 });
 // ==========================================
 // LOGIN (VERIFIED EMAIL + PASSWORD) + LOCKOUT
@@ -1305,12 +1338,17 @@ authRouter.post('/login', authStrictLimiter, (req, res) => {
         res.status(400).json({ error: 'Valid email and password are required.' });
         return;
     }
-    const email = parsed.data.email.toLowerCase();
+    const email = parsed.data.email.trim().toLowerCase();
+    const canonicalEmail = canonicalizeEmail(email);
     const masked = maskIdentifier('email', email);
     const meta = getReqClientMeta(req);
     const row = db
-        .prepare('SELECT id, email, role, password_hash, email_verified, is_active, abuse_status, failed_login_attempts, locked_until FROM users WHERE email = ?')
-        .get(email);
+        .prepare(`SELECT id, email, role, password_hash, email_verified, mobile_verified, authentication_methods, is_active, abuse_status, failed_login_attempts, locked_until
+       FROM users
+       WHERE LOWER(email) = LOWER(?) OR LOWER(canonical_email) = LOWER(?)
+       ORDER BY CASE WHEN LOWER(email) = LOWER(?) THEN 0 ELSE 1 END
+       LIMIT 1`)
+        .get(email, canonicalEmail, email);
     if (!row) {
         recordSecurityAudit({
             userId: null,
@@ -1338,7 +1376,7 @@ authRouter.post('/login', authStrictLimiter, (req, res) => {
         });
         return;
     }
-    if (!row.is_active && row.email_verified) {
+    if (!row.is_active && isLoginEligibleUser({ ...row, is_active: 1 })) {
         res.status(403).json({
             error: 'This account has been suspended due to security policy violations. Contact support.',
             code: 'ACCOUNT_SUSPENDED',
@@ -1381,9 +1419,9 @@ authRouter.post('/login', authStrictLimiter, (req, res) => {
         });
         return;
     }
-    if (!row.email_verified || !row.is_active) {
+    if (!isLoginEligibleUser(row)) {
         res.status(403).json({
-            error: 'Your email address is not verified yet. Please verify your 6-digit email OTP before signing in.',
+            error: 'Your account is not verified yet. Please complete OTP verification before signing in.',
             code: 'EMAIL_NOT_VERIFIED',
             email: row.email,
         });
@@ -1412,155 +1450,6 @@ authRouter.post('/login', authStrictLimiter, (req, res) => {
     res.json({ user: getUserProfile(row.id), token });
 });
 // ==========================================
-// LOGIN VIA HTTPS EMAIL OTP (RESEND PRIMARY)
-// ==========================================
-authRouter.post('/email/login/send-otp', otpSendLimiter, async (req, res) => {
-    const parsed = emailOtpSchema.safeParse(req.body);
-    if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Valid email address is required.' });
-        return;
-    }
-    const email = parsed.data.email.toLowerCase();
-    const canonicalEmail = canonicalizeEmail(email);
-    const meta = getReqClientMeta(req);
-    const masked = maskIdentifier('email', email);
-    const row = db
-        .prepare('SELECT id, email, email_verified, is_active, abuse_status, locked_until FROM users WHERE email = ? OR canonical_email = ?')
-        .get(email, canonicalEmail);
-    if (!row) {
-        recordSecurityAudit({
-            userId: null,
-            eventType: 'LOGIN_EMAIL_OTP_UNKNOWN',
-            identifierMasked: masked,
-            ...meta,
-            success: false,
-            detail: 'Email OTP login requested for unregistered email',
-        });
-        res.status(404).json({
-            error: 'No verified account found for this email address. Please create an account first.',
-        });
-        return;
-    }
-    if (row.locked_until && new Date(row.locked_until).getTime() > Date.now()) {
-        const minsLeft = Math.ceil((new Date(row.locked_until).getTime() - Date.now()) / 60000);
-        res.status(423).json({
-            error: `Account temporarily locked. Try again in ${minsLeft} minute(s) or reset your password via Email OTP.`,
-        });
-        return;
-    }
-    if ((!row.is_active && row.email_verified) || row.abuse_status === 'SUSPENDED') {
-        res.status(403).json({
-            error: 'This account has been suspended due to security policy violations. Contact support.',
-            code: 'ACCOUNT_SUSPENDED',
-        });
-        return;
-    }
-    if (!row.email_verified || !row.is_active) {
-        res.status(403).json({
-            error: 'Your email address is not verified yet. Please verify your registration OTP first.',
-            code: 'EMAIL_NOT_VERIFIED',
-            email: row.email,
-        });
-        return;
-    }
-    try {
-        const issued = await issueOtpChallenge({
-            channel: 'email',
-            identifier: row.email.toLowerCase(),
-            purpose: 'LOGIN_EMAIL',
-            userId: row.id,
-            ...meta,
-        });
-        res.json({
-            ok: true,
-            email: row.email,
-            expiresAt: issued.expiresAt,
-            expiresInSeconds: issued.expiresInSeconds,
-            cooldownSeconds: issued.cooldownSeconds,
-            deliveryMode: issued.deliveryMode,
-            message: 'Verification code sent successfully to your email.',
-        });
-    }
-    catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to send login verification email.';
-        res.status(getOtpDeliveryErrorStatus(msg)).json({ error: msg });
-    }
-});
-authRouter.post('/email/login/verify-otp', authStrictLimiter, (req, res) => {
-    const parsed = emailLoginVerifySchema.safeParse(req.body);
-    if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Valid email and 6-digit OTP required.' });
-        return;
-    }
-    const email = parsed.data.email.toLowerCase();
-    const canonicalEmail = canonicalizeEmail(email);
-    const meta = getReqClientMeta(req);
-    const masked = maskIdentifier('email', email);
-    const row = db
-        .prepare('SELECT id, email, role, email_verified, is_active, abuse_status, authentication_methods, locked_until FROM users WHERE email = ? OR canonical_email = ?')
-        .get(email, canonicalEmail);
-    if (!row) {
-        res.status(404).json({ error: 'Account not found. Please register first.' });
-        return;
-    }
-    if (row.locked_until && new Date(row.locked_until).getTime() > Date.now()) {
-        const minsLeft = Math.ceil((new Date(row.locked_until).getTime() - Date.now()) / 60000);
-        res.status(423).json({ error: `Account temporarily locked. Try again in ${minsLeft} minute(s).` });
-        return;
-    }
-    if ((!row.is_active && row.email_verified) || row.abuse_status === 'SUSPENDED') {
-        res.status(403).json({
-            error: 'This account has been suspended due to security policy violations. Contact support.',
-            code: 'ACCOUNT_SUSPENDED',
-        });
-        return;
-    }
-    if (!row.email_verified || !row.is_active) {
-        res.status(403).json({
-            error: 'Your email address is not verified yet.',
-            code: 'EMAIL_NOT_VERIFIED',
-            email: row.email,
-        });
-        return;
-    }
-    try {
-        verifyOtpChallenge({
-            channel: 'email',
-            identifier: row.email.toLowerCase(),
-            purpose: 'LOGIN_EMAIL',
-            otp: parsed.data.otp,
-            userId: row.id,
-            ...meta,
-        });
-    }
-    catch (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid or expired OTP.' });
-        return;
-    }
-    const methods = mergeAuthMethods(row.authentication_methods, ['email_otp']);
-    db.prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL, authentication_methods = ?, updated_at = ? WHERE id = ?').run(methods, new Date().toISOString(), row.id);
-    ensurePaperAccount(row.id);
-    const effectiveRole = resolveAndSyncUserRole(row.id);
-    const rememberMe = parsed.data.rememberMe !== false;
-    const { token, ttlSeconds } = createUserSession({
-        userId: row.id,
-        emailOrMobile: row.email,
-        role: effectiveRole,
-        ...meta,
-        rememberMe,
-    });
-    recordSecurityAudit({
-        userId: row.id,
-        eventType: 'LOGIN_EMAIL_OTP',
-        identifierMasked: masked,
-        ...meta,
-        success: true,
-        detail: `Signed in via verified Email OTP (rememberMe=${rememberMe})`,
-    });
-    setSessionCookie(res, token, rememberMe, ttlSeconds);
-    res.json({ ok: true, user: getUserProfile(row.id), token });
-});
-// ==========================================
 // FORGOT PASSWORD & ACCOUNT RECOVERY WITH OTP
 // ==========================================
 authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res) => {
@@ -1573,9 +1462,17 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
     let identifier = parsed.data.identifier.trim().toLowerCase();
     let user;
     if (parsed.data.channel === 'email') {
-        user = db
-            .prepare('SELECT id FROM users WHERE (email = ? AND email_verified = 1) OR recovery_email = ?')
-            .get(identifier, identifier);
+        const canonicalEmail = canonicalizeEmail(identifier);
+        const candidate = db
+            .prepare('SELECT id, email_verified, recovery_email, is_active, authentication_methods FROM users WHERE email = ? OR canonical_email = ? OR recovery_email = ?')
+            .get(identifier, canonicalEmail, identifier);
+        if (candidate &&
+            candidate.is_active &&
+            (candidate.email_verified ||
+                candidate.recovery_email === identifier ||
+                parseAuthMethods(candidate.authentication_methods).some((m) => ['in_app_otp', 'demo_otp', 'website_otp_preview'].includes(m)))) {
+            user = { id: candidate.id };
+        }
     }
     else {
         if (!getAuthCapabilities().smsOtpEnabled) {
@@ -1585,15 +1482,21 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
             });
             return;
         }
-        const norm = normalizeMobile(identifier, parsed.data.countryCode);
+        const norm = normalizeMobile(identifier, parsed.data.countryCode || '+91');
         if (!norm) {
-            res.status(400).json({ error: 'Invalid mobile format.' });
+            res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number.' });
             return;
         }
         identifier = norm;
-        user = db
-            .prepare('SELECT id FROM users WHERE mobile = ? AND mobile_verified = 1')
-            .get(identifier);
+        const candidate = db
+            .prepare('SELECT id, mobile_verified, is_active, authentication_methods FROM users WHERE mobile = ? OR canonical_mobile = ?')
+            .get(identifier, identifier);
+        if (candidate &&
+            candidate.is_active &&
+            (candidate.mobile_verified ||
+                parseAuthMethods(candidate.authentication_methods).some((m) => ['in_app_otp', 'demo_otp', 'website_otp_preview'].includes(m)))) {
+            user = { id: candidate.id };
+        }
     }
     if (!user) {
         // Anti-enumeration: never disclose whether an unlinked email/mobile is registered
@@ -1615,8 +1518,10 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
             userId: user.id,
             ...meta,
         });
+        setWebsitePreviewOtpCookie(res, issued);
         res.json({
             ok: true,
+            ...websitePreviewMeta(issued),
             expiresAt: issued.expiresAt,
             expiresInSeconds: issued.expiresInSeconds,
             cooldownSeconds: issued.cooldownSeconds,
@@ -1648,18 +1553,38 @@ authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) =>
             });
             return;
         }
-        const norm = normalizeMobile(identifier, parsed.data.countryCode);
+        const norm = normalizeMobile(identifier, parsed.data.countryCode || '+91');
         if (!norm) {
             res.status(400).json({ error: 'Invalid mobile format.' });
             return;
         }
         identifier = norm;
     }
-    const user = parsed.data.channel === 'email'
-        ? db
-            .prepare('SELECT id, authentication_methods FROM users WHERE (email = ? AND email_verified = 1) OR recovery_email = ?')
-            .get(identifier, identifier)
-        : db.prepare('SELECT id, authentication_methods FROM users WHERE mobile = ? AND mobile_verified = 1').get(identifier);
+    let user;
+    if (parsed.data.channel === 'email') {
+        const canonicalEmail = canonicalizeEmail(identifier);
+        const candidate = db
+            .prepare('SELECT id, email_verified, recovery_email, is_active, authentication_methods FROM users WHERE email = ? OR canonical_email = ? OR recovery_email = ?')
+            .get(identifier, canonicalEmail, identifier);
+        if (candidate &&
+            candidate.is_active &&
+            (candidate.email_verified ||
+                candidate.recovery_email === identifier ||
+                parseAuthMethods(candidate.authentication_methods).some((m) => ['in_app_otp', 'demo_otp', 'website_otp_preview'].includes(m)))) {
+            user = { id: candidate.id, authentication_methods: candidate.authentication_methods };
+        }
+    }
+    else {
+        const candidate = db
+            .prepare('SELECT id, mobile_verified, is_active, authentication_methods FROM users WHERE mobile = ? OR canonical_mobile = ?')
+            .get(identifier, identifier);
+        if (candidate &&
+            candidate.is_active &&
+            (candidate.mobile_verified ||
+                parseAuthMethods(candidate.authentication_methods).some((m) => ['in_app_otp', 'demo_otp', 'website_otp_preview'].includes(m)))) {
+            user = { id: candidate.id, authentication_methods: candidate.authentication_methods };
+        }
+    }
     if (!user) {
         res.status(400).json({ error: 'Invalid OTP or recovery identifier.' });
         return;
@@ -1680,7 +1605,7 @@ authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) =>
         return;
     }
     const newHash = hashPassword(parsed.data.newPassword);
-    const updatedMethods = mergeAuthMethods(user.authentication_methods, ['password']);
+    const updatedMethods = mergeAuthMethods(user.authentication_methods, ['email_password']);
     db.prepare('UPDATE users SET password_hash = ?, authentication_methods = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?').run(newHash, updatedMethods, new Date().toISOString(), user.id);
     // Revoke all existing sessions upon password reset
     revokeAllUserSessions(user.id);
@@ -2046,6 +1971,7 @@ authRouter.post('/logout-all', requireAuth, (req, res) => {
     res.json({ ok: true });
 });
 authRouter.get('/me', requireAuth, (req, res) => {
+    resolveAndSyncUserRole(req.user.userId);
     const profile = getUserProfile(req.user.userId);
     if (!profile) {
         res.status(404).json({ error: 'User not found' });

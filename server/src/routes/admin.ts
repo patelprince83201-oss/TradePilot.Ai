@@ -5,6 +5,7 @@ import { authorizeAdmin } from '../middleware/rbac.js';
 import { type AuthenticatedRequest } from '../security.js';
 import { maskIdentifier, recordSecurityAudit, revokeAllUserSessions } from '../services/authService.js';
 import { getMonitoringSnapshot, logStructured } from '../services/monitoring.js';
+import { isVerifiedOwnerAccount } from '../services/ownerIdentity.js';
 import {
   ensureSubscriptionRow,
   FREE_LIFETIME_AI_CREDITS,
@@ -359,6 +360,18 @@ adminRouter.patch('/users/:id/status', (req: AuthenticatedRequest, res) => {
       parsed.data.role === 'user')
   ) {
     res.status(400).json({ error: 'Admins cannot suspend or demote their own active session.' });
+    return;
+  }
+
+  if (
+    isVerifiedOwnerAccount(target) &&
+    (parsed.data.isActive === false ||
+      parsed.data.abuseStatus === 'SUSPENDED' ||
+      parsed.data.role === 'user')
+  ) {
+    res.status(400).json({
+      error: 'Permanent owner administrator account cannot be demoted or suspended.',
+    });
     return;
   }
 

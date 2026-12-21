@@ -7,28 +7,38 @@
 
 :root,
 html.dark {
-  --tp-bg: #070b12;
+  --tp-bg: #06090f;
   --tp-surface: #0b111c;
-  --tp-elevated: #111927;
+  --tp-elevated: #101827;
   --tp-inset: #080d16;
-  --tp-border: #1e293b;
+  --tp-border: #1d283a;
+  --tp-border-strong: #2b3b54;
   --tp-text: #f1f5f9;
   --tp-text-muted: #94a3b8;
   --tp-text-dim: #64748b;
-  --tp-hover: rgba(30, 41, 59, 0.55);
+  --tp-hover: rgba(30, 41, 59, 0.6);
+  --tp-accent: #38bdf8;
+  --tp-bull: #10b981;
+  --tp-bear: #ef4444;
+  --tp-panel-shadow: 0 12px 32px -12px rgba(2, 6, 23, 0.65);
   color-scheme: dark;
 }
 
 html.light {
-  --tp-bg: #f1f5f9;
+  --tp-bg: #eef2f7;
   --tp-surface: #ffffff;
   --tp-elevated: #f8fafc;
-  --tp-inset: #f8fafc;
-  --tp-border: #cbd5e1;
+  --tp-inset: #f1f5f9;
+  --tp-border: #d5dde8;
+  --tp-border-strong: #b8c4d4;
   --tp-text: #0f172a;
   --tp-text-muted: #475569;
   --tp-text-dim: #64748b;
-  --tp-hover: rgba(226, 232, 240, 0.7);
+  --tp-hover: rgba(226, 232, 240, 0.72);
+  --tp-accent: #0284c7;
+  --tp-bull: #059669;
+  --tp-bear: #dc2626;
+  --tp-panel-shadow: 0 10px 28px -14px rgba(15, 23, 42, 0.14);
   color-scheme: light;
 }
 
@@ -41,7 +51,9 @@ html.light {
     font-family: var(--font-sans);
     background-color: var(--tp-bg);
     color: var(--tp-text);
-    transition: background-color 160ms ease, color 160ms ease;
+    overflow-x: hidden;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .tabular-nums {
@@ -55,6 +67,7 @@ html.light {
 .tp-surface {
   background-color: var(--tp-surface);
   border-color: var(--tp-border);
+  box-shadow: var(--tp-panel-shadow);
 }
 .tp-elevated {
   background-color: var(--tp-elevated);
@@ -90,14 +103,116 @@ html.light {
   cursor: pointer !important;
 }
 
+/* Lightweight GPU-accelerated institutional UI transitions */
+@keyframes tpFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tpScaleIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tpShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes tpFlashUp {
+  0% {
+    color: var(--tp-bull);
+    text-shadow: 0 0 10px rgba(16, 185, 129, 0.38);
+  }
+  100% {
+    text-shadow: none;
+  }
+}
+
+@keyframes tpFlashDown {
+  0% {
+    color: var(--tp-bear);
+    text-shadow: 0 0 10px rgba(239, 68, 68, 0.38);
+  }
+  100% {
+    text-shadow: none;
+  }
+}
+
+.tp-animate-fade-up {
+  animation: tpFadeUp 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tp-animate-scale-in {
+  animation: tpScaleIn 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tp-skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(148, 163, 184, 0.08) 25%,
+    rgba(56, 189, 248, 0.16) 50%,
+    rgba(148, 163, 184, 0.08) 75%
+  );
+  background-size: 200% 100%;
+  animation: tpShimmer 1.6s linear infinite;
+}
+
+.tp-price-flash-up {
+  animation: tpFlashUp 650ms ease-out;
+}
+
+.tp-price-flash-down {
+  animation: tpFlashDown 650ms ease-out;
+}
+
+.tp-press {
+  transition: transform 120ms ease, background-color 160ms ease, border-color 160ms ease,
+    color 160ms ease, box-shadow 160ms ease;
+}
+
+.tp-press:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: var(--tp-bg);
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
   background: var(--tp-border);
   border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--tp-border-strong);
 }

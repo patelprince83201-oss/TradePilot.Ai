@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { db } from '../db.js';
+import { hasCompletedRegistrationAuth } from './ownerIdentity.js';
 export const FREE_LIFETIME_AI_CREDITS = 10;
 export const MONTHLY_PRICE_INR = 1999;
 export const ANNUAL_PRICE_INR = 23599;
@@ -249,13 +250,13 @@ export class AnalysisQuotaError extends Error {
 export function reserveAnalysisCredit(params) {
     const { userId, symbol, timeframe, idempotencyKey } = params;
     const user = db
-        .prepare('SELECT role, email_verified, mobile_verified, is_active, abuse_status FROM users WHERE id = ?')
+        .prepare('SELECT role, email_verified, mobile_verified, authentication_methods, is_active, abuse_status FROM users WHERE id = ?')
         .get(userId);
     if (!user || !user.is_active || user.abuse_status === 'SUSPENDED') {
         throw new AnalysisQuotaError(403, 'ACCOUNT_INACTIVE', 'Account is inactive or suspended.');
     }
     const isAdmin = user.role === 'admin';
-    if (!isAdmin && !user.email_verified && !user.mobile_verified) {
+    if (!isAdmin && !hasCompletedRegistrationAuth(user)) {
         throw new AnalysisQuotaError(403, 'ACCOUNT_UNVERIFIED', 'Verify your email or mobile OTP to unlock your 10 lifetime free AI analyses.');
     }
     // Ensure row & refresh expirations/daily windows before locking transaction

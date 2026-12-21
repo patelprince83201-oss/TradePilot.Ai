@@ -1,5 +1,6 @@
 import { db } from '../db.js';
 import { requireAdmin, requireAuth, } from '../security.js';
+import { hasCompletedRegistrationAuth } from '../services/ownerIdentity.js';
 import { getSubscriptionSnapshot } from '../services/subscriptions.js';
 /**
  * Reusable RBAC Middleware Exports (authenticateUser, authorizeAdmin, checkAnalysisAccess)
@@ -21,7 +22,7 @@ export function checkAnalysisAccess(req, res, next) {
         return;
     }
     const user = db
-        .prepare('SELECT role, email_verified, mobile_verified, is_active, abuse_status FROM users WHERE id = ?')
+        .prepare('SELECT role, email_verified, mobile_verified, authentication_methods, is_active, abuse_status FROM users WHERE id = ?')
         .get(req.user.userId);
     if (!user || !user.is_active || user.abuse_status === 'SUSPENDED') {
         res.status(403).json({
@@ -35,7 +36,7 @@ export function checkAnalysisAccess(req, res, next) {
         next();
         return;
     }
-    if (!user.email_verified && !user.mobile_verified) {
+    if (!hasCompletedRegistrationAuth(user)) {
         res.status(403).json({
             error: 'Verify your email or mobile OTP to unlock your 10 lifetime free AI analyses.',
             code: 'ACCOUNT_UNVERIFIED',

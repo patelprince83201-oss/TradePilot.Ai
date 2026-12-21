@@ -4,7 +4,7 @@
   "private": true,
   "description": "TradePilot - AI-Powered Market Analysis, Alerts, Backtesting & Paper Trading Platform for Indian & Crypto Markets",
   "scripts": {
-    "dev": "concurrently -n API,WEB -c cyan,green \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "dev": "node scripts/dev.mjs",
     "build": "npm --prefix server run build && npm --prefix client run build",
     "start": "npm --prefix server run start",
     "test": "npm --prefix server test && npx --prefix server tsx --test client/src/drawings/coords.test.ts client/src/indicators/engine.test.ts client/src/utils/webOtp.test.ts"

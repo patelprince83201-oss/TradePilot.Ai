@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { DatabaseSync } from 'node:sqlite';
-import { config, normalizeOwnerPhone } from './config.js';
+import { config, isWebsiteOtpPreviewEnabled, normalizeOwnerPhone } from './config.js';
 export const db = new DatabaseSync(config.dbPath);
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
@@ -65,9 +65,11 @@ export function initDatabase() {
     CREATE TABLE IF NOT EXISTS pending_email_registrations (
       email TEXT PRIMARY KEY,
       canonical_email TEXT NOT NULL,
+      mobile TEXT,
+      canonical_mobile TEXT,
       name TEXT NOT NULL,
       password_hash TEXT NOT NULL,
-      provider TEXT NOT NULL DEFAULT 'msg91_widget',
+      provider TEXT NOT NULL DEFAULT 'in_app',
       msg91_req_id TEXT,
       attempts INTEGER NOT NULL DEFAULT 0,
       resend_count INTEGER NOT NULL DEFAULT 1,
@@ -429,8 +431,10 @@ export function initDatabase() {
     }
     // Safe forward migrations for pending_email_registrations
     const pendingCols = [
-        "ALTER TABLE pending_email_registrations ADD COLUMN provider TEXT NOT NULL DEFAULT 'msg91_widget';",
+        "ALTER TABLE pending_email_registrations ADD COLUMN provider TEXT NOT NULL DEFAULT 'in_app';",
         'ALTER TABLE pending_email_registrations ADD COLUMN msg91_req_id TEXT;',
+        'ALTER TABLE pending_email_registrations ADD COLUMN mobile TEXT;',
+        'ALTER TABLE pending_email_registrations ADD COLUMN canonical_mobile TEXT;',
         'ALTER TABLE pending_email_registrations ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;',
         'ALTER TABLE pending_email_registrations ADD COLUMN resend_count INTEGER NOT NULL DEFAULT 1;',
         "ALTER TABLE pending_email_registrations ADD COLUMN last_sent_at TEXT NOT NULL DEFAULT '';",
@@ -632,31 +636,54 @@ export function bootstrapOwnerAdmin(opts) {
     if (emailList.length === 0 && phoneList.length === 0)
         return;
     const now = new Date().toISOString();
-    const findEmailStmt = db.prepare('SELECT id, role, email_verified FROM users WHERE LOWER(email) = LOWER(?) OR LOWER(canonical_email) = LOWER(?)');
-    const promoteEmailStmt = db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ? AND email_verified = 1 AND role != 'admin'");
-    const findPhoneStmt = db.prepare('SELECT id, role, mobile_verified FROM users WHERE mobile = ? OR canonical_mobile = ?');
-    const promotePhoneStmt = db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ? AND mobile_verified = 1 AND role != 'admin'");
+    const canPromotePreview = isWebsiteOtpPreviewEnabled();
+    const findEmailStmt = db.prepare('SELECT id, role, email_verified, authentication_methods FROM users WHERE LOWER(email) = LOWER(?) OR LOWER(canonical_email) = LOWER(?)');
+    const promoteEmailStmt = db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ? AND role != 'admin'");
+    const findPhoneStmt = db.prepare('SELECT id, role, mobile_verified, authentication_methods FROM users WHERE mobile = ? OR canonical_mobile = ?');
+    const promotePhoneStmt = db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ? AND role != 'admin'");
     const revokeStaleStmt = db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL');
+    const isPreviewAuthenticated = (methodsRaw) => {
+        if (!canPromotePreview || !methodsRaw)
+            return false;
+        try {
+            const parsed = JSON.parse(methodsRaw);
+            return (Array.isArray(parsed) &&
+                (parsed.includes('website_otp_preview') ||
+                    parsed.includes('in_app_otp') ||
+                    parsed.includes('demo_otp')));
+        }
+        catch {
+            return false;
+        }
+    };
+    const matchedOwnerAccountIds = new Set();
     // Promote existing verified owner phone accounts (never merging separate accounts or creating duplicates)
     for (const targetPhone of phoneList) {
         const existingPhone = findPhoneStmt.get(targetPhone, targetPhone);
-        if (existingPhone && existingPhone.mobile_verified === 1 && existingPhone.role !== 'admin') {
-            promotePhoneStmt.run(now, existingPhone.id);
-            revokeStaleStmt.run(now, existingPhone.id);
+        if (existingPhone && (existingPhone.mobile_verified === 1 || isPreviewAuthenticated(existingPhone.authentication_methods))) {
+            matchedOwnerAccountIds.add(existingPhone.id);
+            if (existingPhone.role !== 'admin') {
+                promotePhoneStmt.run(now, existingPhone.id);
+                revokeStaleStmt.run(now, existingPhone.id);
+            }
         }
     }
     for (const targetEmail of emailList) {
         const canonical = canonicalizeAdminEmail(targetEmail);
         const existing = findEmailStmt.get(targetEmail, canonical);
         if (existing) {
-            if (existing.email_verified === 1 && existing.role !== 'admin') {
-                promoteEmailStmt.run(now, existing.id);
-                revokeStaleStmt.run(now, existing.id);
+            if (existing.email_verified === 1 || isPreviewAuthenticated(existing.authentication_methods)) {
+                matchedOwnerAccountIds.add(existing.id);
+                if (existing.role !== 'admin') {
+                    promoteEmailStmt.run(now, existing.id);
+                    revokeStaleStmt.run(now, existing.id);
+                }
             }
             continue;
         }
         // Bootstrap only ONE primary owner account when ADMIN_BOOTSTRAP_PASSWORD is explicitly configured
         const primaryEmail = (opts?.adminEmail ?? config.security.adminEmail).trim().toLowerCase();
+        const primaryPhone = normalizeOwnerPhone(opts?.ownerPhone ?? config.security.ownerAdminPhone);
         const bootstrapPw = opts?.adminBootstrapPassword ?? config.security.adminBootstrapPassword;
         const isPrimary = primaryEmail && targetEmail === primaryEmail;
         const isStrongPw = bootstrapPw.length >= 8 &&
@@ -665,18 +692,31 @@ export function bootstrapOwnerAdmin(opts) {
             /[0-9]/.test(bootstrapPw) &&
             /[^A-Za-z0-9]/.test(bootstrapPw);
         if (isPrimary && isStrongPw) {
-            const userId = crypto.randomUUID();
             const pwHash = bcrypt.hashSync(bootstrapPw, 12);
             db.exec('BEGIN IMMEDIATE');
             try {
                 // Re-check inside lock to avoid duplicates under concurrent boots
                 const doubleCheck = findEmailStmt.get(targetEmail, canonical);
-                if (!doubleCheck) {
+                const existingPhoneAccount = primaryPhone
+                    ? db
+                        .prepare('SELECT id, email, mobile_verified FROM users WHERE mobile = ? OR canonical_mobile = ?')
+                        .get(primaryPhone, primaryPhone)
+                    : undefined;
+                if (!doubleCheck && existingPhoneAccount && existingPhoneAccount.mobile_verified === 1 && !existingPhoneAccount.email) {
+                    // Attach primary owner email onto existing verified owner phone account (single admin identity)
+                    db.prepare(`UPDATE users
+             SET email = ?, canonical_email = ?, email_verified = 1,
+                 password_hash = COALESCE(password_hash, ?), role = 'admin', updated_at = ?
+             WHERE id = ?`).run(targetEmail, canonical, pwHash, now, existingPhoneAccount.id);
+                }
+                else if (!doubleCheck) {
+                    const userId = crypto.randomUUID();
+                    const attachPhone = primaryPhone && !existingPhoneAccount ? primaryPhone : null;
                     db.prepare(`INSERT INTO users (
-               id, email, canonical_email, name, password_hash, role,
+               id, email, canonical_email, mobile, canonical_mobile, name, password_hash, role,
                email_verified, mobile_verified, is_active, abuse_status, risk_score,
                created_at, updated_at
-             ) VALUES (?, ?, ?, 'Platform Owner', ?, 'admin', 1, 0, 1, 'CLEAR', 0, ?, ?)`).run(userId, targetEmail, canonical, pwHash, now, now);
+             ) VALUES (?, ?, ?, ?, ?, 'Platform Owner', ?, 'admin', 1, ?, 1, 'CLEAR', 0, ?, ?)`).run(userId, targetEmail, canonical, attachPhone, attachPhone, pwHash, attachPhone ? 1 : 0, now, now);
                     db.prepare(`INSERT OR IGNORE INTO subscriptions (
                user_id, plan_id, status, billing_cycle, is_simulated_billing,
                free_credits_total, free_credits_used, updated_at
@@ -693,5 +733,22 @@ export function bootstrapOwnerAdmin(opts) {
                 throw err;
             }
         }
+    }
+    const primaryEmailRowId = (() => {
+        const pe = (opts?.adminEmail ?? config.security.adminEmail).trim().toLowerCase();
+        if (!pe)
+            return null;
+        const row = findEmailStmt.get(pe, canonicalizeAdminEmail(pe));
+        return row?.id ?? null;
+    })();
+    const primaryPhoneRowId = (() => {
+        const pp = normalizeOwnerPhone(opts?.ownerPhone ?? config.security.ownerAdminPhone);
+        if (!pp)
+            return null;
+        const row = findPhoneStmt.get(pp, pp);
+        return row?.id ?? null;
+    })();
+    if (primaryEmailRowId && primaryPhoneRowId && primaryEmailRowId !== primaryPhoneRowId) {
+        console.warn('[TradePilot Owner Bootstrap Warning] Configured ADMIN_EMAIL and ADMIN_PHONE currently belong to separate user accounts. Separate accounts are preserved rather than automatically merged.');
     }
 }

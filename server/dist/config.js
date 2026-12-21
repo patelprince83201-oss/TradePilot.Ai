@@ -16,16 +16,30 @@ const serverDirEnv = path.join(serverDir, '.env');
 // ==========================================
 // 2. LOAD ENVIRONMENT VARIABLES
 // ==========================================
-// Load repository-level environment first.
-if (fs.existsSync(repoRootEnv)) {
-    dotenv.config({ path: repoRootEnv });
+function loadEnvFileNonDestructively(filePath) {
+    if (!fs.existsSync(filePath))
+        return;
+    try {
+        const parsed = dotenv.parse(fs.readFileSync(filePath, 'utf8'));
+        for (const [key, rawValue] of Object.entries(parsed)) {
+            const incoming = rawValue.trim();
+            const existing = process.env[key]?.trim() || '';
+            // Never overwrite non-empty runtime environment variables (e.g. Render dashboard vars)
+            // and never write empty strings over an unset or fallback value.
+            if (!existing && incoming) {
+                process.env[key] = rawValue;
+            }
+        }
+    }
+    catch {
+        // Fallback to standard dotenv without overriding existing runtime env vars
+        dotenv.config({ path: filePath, override: false });
+    }
 }
-// Backend .env overrides repository-level values.
-if (fs.existsSync(serverDirEnv)) {
-    dotenv.config({ path: serverDirEnv, override: true });
-}
-// Load default .env if available.
-dotenv.config();
+// Backend .env fills missing runtime variables first; repo-root .env fills any remaining ones.
+loadEnvFileNonDestructively(serverDirEnv);
+loadEnvFileNonDestructively(repoRootEnv);
+loadEnvFileNonDestructively(path.resolve(process.cwd(), '.env'));
 // ==========================================
 // 3. DATA DIRECTORY
 // ==========================================
@@ -79,7 +93,7 @@ const IGNORED_ADMIN_PLACEHOLDERS = new Set([
     'owner@example.com',
 ]);
 function normalizeAdminEmail(raw) {
-    const cleaned = (raw || '').trim().toLowerCase();
+    const cleaned = stripWrappingQuotes(raw).toLowerCase();
     if (!cleaned ||
         !cleaned.includes('@') ||
         IGNORED_ADMIN_PLACEHOLDERS.has(cleaned)) {
@@ -91,7 +105,7 @@ function normalizeAdminEmail(raw) {
 // 6. OWNER PHONE NORMALIZATION
 // ==========================================
 export function normalizeOwnerPhone(raw) {
-    const stripped = (raw || '')
+    const stripped = stripWrappingQuotes(raw)
         .replace(/[\s\-()]/g, '')
         .trim();
     if (!stripped || stripped === '0000000000') {
@@ -99,6 +113,9 @@ export function normalizeOwnerPhone(raw) {
     }
     if (/^\+[1-9]\d{7,14}$/.test(stripped)) {
         return stripped;
+    }
+    if (/^91[6-9]\d{9}$/.test(stripped)) {
+        return `+${stripped}`;
     }
     if (/^[6-9]\d{9}$/.test(stripped)) {
         return `+91${stripped}`;
@@ -119,13 +136,17 @@ const adminEmails = Array.from(new Set([
     normalizeAdminEmail(process.env.ADMIN_EMAIL),
     ...extraAdminEmails,
 ].filter(Boolean)));
-const primaryOwnerPhone = normalizeOwnerPhone(process.env.OWNER_ADMIN_PHONE);
-const extraOwnerPhones = (process.env.OWNER_ADMIN_PHONES || '')
+const primaryOwnerPhone = normalizeOwnerPhone(process.env.OWNER_ADMIN_PHONE) ||
+    normalizeOwnerPhone(process.env.ADMIN_PHONE);
+const extraOwnerPhones = (process.env.OWNER_ADMIN_PHONES ||
+    process.env.ADMIN_PHONES ||
+    '')
     .split(',')
     .map((phone) => normalizeOwnerPhone(phone))
     .filter(Boolean);
 const ownerPhones = Array.from(new Set([
     primaryOwnerPhone,
+    normalizeOwnerPhone(process.env.ADMIN_PHONE),
     ...extraOwnerPhones,
 ].filter(Boolean)));
 export function stripWrappingQuotes(raw) {
@@ -135,6 +156,16 @@ export function stripWrappingQuotes(raw) {
         return trimmed.slice(1, -1).trim();
     }
     return trimmed;
+}
+function firstNonEmpty(...values) {
+    for (const val of values) {
+        if (val === undefined || val === null)
+            continue;
+        const cleaned = stripWrappingQuotes(String(val));
+        if (cleaned)
+            return cleaned;
+    }
+    return '';
 }
 export function isValidResendApiKeyFormat(apiKey) {
     const cleaned = stripWrappingQuotes(apiKey);
@@ -151,10 +182,10 @@ export function isValidResendApiKeyFormat(apiKey) {
     return cleaned.startsWith('re_');
 }
 export function getLiveEmailDeliveryConfig() {
-    const rawEmailProvider = stripWrappingQuotes(process.env.EMAIL_PROVIDER ?? config.authDelivery.emailProvider).toLowerCase();
-    const smtpUser = stripWrappingQuotes(process.env.SMTP_USER ?? config.authDelivery.smtpUser);
-    const smtpPass = stripWrappingQuotes(process.env.SMTP_PASS ?? process.env.SMTP_PASSWORD ?? config.authDelivery.smtpPass);
-    const resendApiKey = stripWrappingQuotes(process.env.RESEND_API_KEY ?? config.authDelivery.resendApiKey);
+    const rawEmailProvider = firstNonEmpty(process.env.EMAIL_PROVIDER, config.authDelivery.emailProvider).toLowerCase();
+    const smtpUser = firstNonEmpty(process.env.SMTP_USER, config.authDelivery.smtpUser);
+    const smtpPass = firstNonEmpty(process.env.SMTP_PASS, process.env.SMTP_PASSWORD, config.authDelivery.smtpPass);
+    const resendApiKey = firstNonEmpty(process.env.RESEND_API_KEY, config.authDelivery.resendApiKey);
     let emailProvider = 'smtp';
     if (rawEmailProvider === 'resend') {
         emailProvider = 'resend';
@@ -170,16 +201,16 @@ export function getLiveEmailDeliveryConfig() {
     else if (resendApiKey) {
         emailProvider = 'resend';
     }
-    const rawSmtpHost = stripWrappingQuotes(process.env.SMTP_HOST ?? config.authDelivery.smtpHost);
+    const rawSmtpHost = firstNonEmpty(process.env.SMTP_HOST, config.authDelivery.smtpHost);
     const smtpHost = rawSmtpHost ||
         (smtpUser.toLowerCase().endsWith('@gmail.com') ||
             smtpUser.toLowerCase().endsWith('@googlemail.com') ||
             emailProvider === 'smtp'
             ? 'smtp.gmail.com'
             : '');
-    const rawPort = stripWrappingQuotes(process.env.SMTP_PORT);
-    const smtpPort = Number(rawPort || config.authDelivery.smtpPort || 587);
-    const explicitFrom = stripWrappingQuotes(process.env.EMAIL_FROM ?? process.env.SMTP_FROM ?? config.authDelivery.emailFrom);
+    const rawPort = firstNonEmpty(process.env.SMTP_PORT, config.authDelivery.smtpPort);
+    const smtpPort = Number(rawPort || 587);
+    const explicitFrom = firstNonEmpty(process.env.EMAIL_FROM, process.env.SMTP_FROM, config.authDelivery.emailFrom);
     const emailFrom = explicitFrom ||
         (emailProvider === 'smtp' && smtpUser ? `TradePilot Security <${smtpUser}>` : '');
     return {
@@ -193,11 +224,24 @@ export function getLiveEmailDeliveryConfig() {
         emailFrom,
     };
 }
-// ==========================================
+export function getSafeEmailConfigDiagnostics() {
+    const cfg = getLiveEmailDeliveryConfig();
+    return {
+        emailProvider: cfg.emailProvider,
+        smtpHostPresent: Boolean(cfg.smtpHost),
+        smtpPort: cfg.smtpPort,
+        smtpUserPresent: Boolean(cfg.smtpUser),
+        smtpPassPresent: Boolean(cfg.smtpPass),
+        emailFromPresent: Boolean(cfg.emailFrom),
+        resendApiKeyPresent: Boolean(cfg.resendApiKey),
+    };
+}
+// ========================================
 // 8. MAIN APPLICATION CONFIGURATION
-// ==========================================
+// ========================================
 export const config = {
     port: Number(process.env.PORT || 4000),
+    host: process.env.HOST?.trim() || '0.0.0.0',
     nodeEnv,
     clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
     dataDir,
@@ -234,16 +278,15 @@ export const config = {
         selfHostedPersonalMode: process.env.SELF_HOSTED_PERSONAL_MODE !== 'false',
     },
     // ========================================
-    // 11. EMAIL AND SMS OTP CONFIGURATION
+    // 11. EMAIL & SMS OTP CONFIGURATION
     // ========================================
     authDelivery: {
-        // Email provider selector: 'smtp' (Gmail SMTP / Nodemailer) | 'resend' (HTTPS API) | 'auto'
         emailProvider: stripWrappingQuotes(process.env.EMAIL_PROVIDER).toLowerCase() || 'auto',
         smtpHost: stripWrappingQuotes(process.env.SMTP_HOST) ||
             (stripWrappingQuotes(process.env.SMTP_USER).toLowerCase().endsWith('@gmail.com') ||
-                stripWrappingQuotes(process.env.SMTP_USER).toLowerCase().endsWith('@googlemail.com'))
-            ? (stripWrappingQuotes(process.env.SMTP_HOST) || 'smtp.gmail.com')
-            : '',
+                stripWrappingQuotes(process.env.SMTP_USER).toLowerCase().endsWith('@googlemail.com')
+                ? 'smtp.gmail.com'
+                : ''),
         smtpPort: Number(stripWrappingQuotes(process.env.SMTP_PORT) || 587),
         smtpUser: stripWrappingQuotes(process.env.SMTP_USER),
         smtpPass: stripWrappingQuotes(process.env.SMTP_PASS || process.env.SMTP_PASSWORD),
@@ -257,20 +300,12 @@ export const config = {
         smsSenderId: process.env.SMS_SENDER_ID?.trim() || 'TRDPLT',
         // Twilio
         twilioAccountSid: process.env.TWILIO_ACCOUNT_SID?.trim() || '',
-        twilioAuthToken: process.env.TWILIO_AUTH_TOKEN?.trim() ||
-            process.env.SMS_API_KEY?.trim() ||
-            '',
-        twilioFromNumber: process.env.TWILIO_FROM_NUMBER?.trim() ||
-            process.env.SMS_SENDER_ID?.trim() ||
-            '',
+        twilioAuthToken: process.env.TWILIO_AUTH_TOKEN?.trim() || process.env.SMS_API_KEY?.trim() || '',
+        twilioFromNumber: process.env.TWILIO_FROM_NUMBER?.trim() || process.env.SMS_SENDER_ID?.trim() || '',
         // MSG91
-        msg91AuthKey: process.env.MSG91_AUTH_KEY?.trim() ||
-            process.env.SMS_API_KEY?.trim() ||
-            '',
+        msg91AuthKey: process.env.MSG91_AUTH_KEY?.trim() || process.env.SMS_API_KEY?.trim() || '',
         msg91TemplateId: process.env.MSG91_TEMPLATE_ID?.trim() || '',
-        msg91SenderId: process.env.MSG91_SENDER_ID?.trim() ||
-            process.env.SMS_SENDER_ID?.trim() ||
-            '',
+        msg91SenderId: process.env.MSG91_SENDER_ID?.trim() || process.env.SMS_SENDER_ID?.trim() || '',
         msg91OtpExpiry: Math.max(1, Math.min(1440, Number(process.env.MSG91_OTP_EXPIRY || 5))),
         msg91WebOtpDomain: (process.env.MSG91_WEBOTP_DOMAIN?.trim() || '')
             .replace(/^https?:\/\//i, '')
@@ -280,7 +315,10 @@ export const config = {
         // Firebase
         firebaseWebApiKey: process.env.FIREBASE_API_KEY?.trim() || '',
         firebaseProjectId: process.env.FIREBASE_PROJECT_ID?.trim() || '',
-        // OTP security: never expose OTP previews or enable demo OTP mode
+        otpExpirySeconds: Math.max(60, Math.min(1800, Number(process.env.OTP_EXPIRY_SECONDS || 300))),
+        otpResendCooldownSeconds: Math.max(15, Math.min(300, Number(process.env.OTP_RESEND_COOLDOWN_SECONDS || 45))),
+        otpMaxAttempts: Math.max(3, Math.min(10, Number(process.env.OTP_MAX_ATTEMPTS || 5))),
+        // Security flags: never return raw OTPs in public API responses or legacy demo previews
         allowDevOtpPreview: false,
         mobileOtpDemoMode: false,
     },
@@ -309,3 +347,9 @@ export const config = {
         ownerPhones,
     },
 };
+export function isWebsiteOtpPreviewEnabled() {
+    const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+    if (isProdRuntime)
+        return false;
+    return stripWrappingQuotes(process.env.WEBSITE_OTP_PREVIEW).toLowerCase() !== 'false';
+}

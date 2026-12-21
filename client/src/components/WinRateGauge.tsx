@@ -45,20 +45,37 @@ export function WinRateGauge({ analysis }: WinRateGaugeProps) {
   const primaryRoundedPct = Math.round(primaryIsBullish ? bullPct : bearPct);
   const primaryDirection = primaryIsBullish ? 'Bullish' : 'Bearish';
 
+  const spanDays =
+    analysis.lookbackDaysScanned && analysis.lookbackDaysScanned > 0
+      ? analysis.lookbackDaysScanned
+      : analysis.dateRange.startIso && analysis.dateRange.endIso
+        ? Math.max(
+            1,
+            Math.round(
+              (new Date(analysis.dateRange.endIso).getTime() -
+                new Date(analysis.dateRange.startIso).getTime()) /
+                86400000
+            )
+          )
+        : 180;
+  const spanMonths = Math.max(1, Math.round(spanDays / 30));
+  const inconclusiveTotal =
+    analysis.inconclusiveCount ?? analysis.ambiguousCount + analysis.unresolvedCount;
+
   return (
-    <div className="rounded-xl border tp-border tp-inset p-3.5 space-y-2.5">
+    <div className="rounded-xl border tp-border tp-inset p-3 space-y-2" data-testid="ai-circular-gauge">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider tp-text">
-          6M Historical Pattern Bias
+        <span className="text-[10px] font-semibold uppercase tracking-wider tp-text">
+          Historical Pattern Odds ({spanMonths}M Backtest)
         </span>
         <span className="text-[10px] font-mono tp-dim">
           {analysis.symbol} · {analysis.timeframe}
         </span>
       </div>
 
-      {/* Single Combined Circular Donut Chart */}
-      <div className="flex flex-col items-center justify-center py-1">
-        <div className="relative w-36 h-36 sm:w-40 sm:h-40 flex items-center justify-center">
+      {/* Single Combined Circular Donut Chart + Side-by-Side Upward / Downward Readout */}
+      <div className="flex items-center gap-3">
+        <div className="relative w-28 h-28 sm:w-32 sm:h-32 shrink-0 flex items-center justify-center">
           <svg
             className="w-full h-full -rotate-90"
             viewBox={`0 0 ${size} ${size}`}
@@ -82,7 +99,7 @@ export function WinRateGauge({ analysis }: WinRateGaugeProps) {
 
             {!isInsufficient && (
               <>
-                {/* Green Section: Bullish % */}
+                {/* Green Section: Upward / Bullish % */}
                 <circle
                   cx={center}
                   cy={center}
@@ -98,7 +115,7 @@ export function WinRateGauge({ analysis }: WinRateGaugeProps) {
                       'stroke-dasharray 0.7s cubic-bezier(0.22, 1, 0.36, 1), stroke-dashoffset 0.7s cubic-bezier(0.22, 1, 0.36, 1)',
                   }}
                 />
-                {/* Red Section: Bearish % */}
+                {/* Red Section: Downward / Bearish % */}
                 <circle
                   cx={center}
                   cy={center}
@@ -119,69 +136,80 @@ export function WinRateGauge({ analysis }: WinRateGaugeProps) {
           </svg>
 
           {/* Center Primary Direction & Percentage */}
-          <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 pointer-events-none">
+          <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-3 pointer-events-none">
             {isInsufficient ? (
               <>
-                <span className="text-[11px] font-mono font-semibold text-amber-400 leading-tight">
-                  Insufficient Data
+                <span className="text-[10px] font-mono font-semibold text-amber-400 leading-tight">
+                  Insufficient
                 </span>
-                <span className="text-[9px] tp-dim mt-1">
-                  {analysis.validClassifiedOutcomes} / {analysis.minimumSampleSize} min valid
+                <span className="text-[9px] tp-dim mt-0.5">
+                  {analysis.validClassifiedOutcomes}/{analysis.minimumSampleSize}
                 </span>
               </>
             ) : (
               <>
                 <span
-                  className={`text-2xl font-mono font-extrabold leading-none tracking-tight ${
+                  className={`text-xl font-mono font-extrabold leading-none tracking-tight ${
                     primaryIsBullish ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
                   {primaryRoundedPct}%
                 </span>
-                <span className="text-xs font-semibold tp-text mt-1 leading-none">
+                <span className="text-[10px] font-semibold tp-text mt-1 leading-none">
                   {primaryDirection}
-                </span>
-                <span className="text-[9px] font-mono tp-dim mt-1">
-                  Last 6 Months
                 </span>
               </>
             )}
           </div>
         </div>
 
-        {/* Compact Legend Below the Donut Circle */}
+        {/* Upward & Downward Potential Breakdown */}
         {!isInsufficient ? (
-          <div
-            className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 mt-2 px-2.5 py-1.5 rounded-lg border tp-border tp-surface text-[11px] font-mono"
-            aria-label="Bullish vs Bearish Legend"
-          >
-            <div className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#10B981] shrink-0" />
-              <span className="tp-muted">Bullish</span>
-              <strong className="text-emerald-400">{bullPct.toFixed(1)}%</strong>
-              <span className="text-[10px] tp-dim">({analysis.bullishCount})</span>
+          <div className="flex-1 min-w-0 space-y-1.5 font-mono" aria-label="Bullish vs Bearish Legend">
+            <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
+                <span className="text-[10px] text-emerald-300 font-semibold truncate">UPWARD</span>
+              </div>
+              <div className="text-right shrink-0">
+                <strong className="text-xs text-emerald-400 tabular-nums">{bullPct.toFixed(1)}%</strong>
+                <span className="text-[9px] tp-dim ml-1">({analysis.bullishCount})</span>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#EF4444] shrink-0" />
-              <span className="tp-muted">Bearish</span>
-              <strong className="text-rose-400">{bearPct.toFixed(1)}%</strong>
-              <span className="text-[10px] tp-dim">({analysis.bearishCount})</span>
+
+            <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-[#EF4444] shrink-0" />
+                <span className="text-[10px] text-rose-300 font-semibold truncate">DOWNWARD</span>
+              </div>
+              <div className="text-right shrink-0">
+                <strong className="text-xs text-rose-400 tabular-nums">{bearPct.toFixed(1)}%</strong>
+                <span className="text-[9px] tp-dim ml-1">({analysis.bearishCount})</span>
+              </div>
+            </div>
+
+            <div className="text-[9px] tp-dim font-sans leading-tight px-0.5 space-y-0.5">
+              <div>
+                Sample: <strong className="tp-text">{analysis.validClassifiedOutcomes}</strong> valid /{' '}
+                {analysis.similarSetupsFound} matches
+                {inconclusiveTotal > 0 ? ` (${inconclusiveTotal} inconclusive excluded)` : ''}.
+              </div>
+              <div>
+                Period: {analysis.dateRange.startIso.slice(0, 10)} → {analysis.dateRange.endIso.slice(0, 10)}.
+                Historical rate ≠ guaranteed future outcome.
+              </div>
             </div>
           </div>
         ) : (
-          <div className="w-full rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 mt-2 text-center text-[11px] text-amber-400">
+          <div className="flex-1 min-w-0 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[10px] text-amber-400">
             <div className="font-semibold">Insufficient Historical Matches</div>
-            <div className="text-[10px] tp-muted mt-0.5">
+            <div className="text-[9px] tp-muted mt-0.5 leading-snug">
               {analysis.insufficientReason ||
                 `Found ${analysis.validClassifiedOutcomes} valid observation(s); minimum ${analysis.minimumSampleSize} required.`}
             </div>
           </div>
         )}
       </div>
-
-      <p className="text-[10px] tp-dim text-center leading-snug">
-        Calculated from matched historical patterns over the last 6 months. Does not guarantee future price movement.
-      </p>
     </div>
   );
 }

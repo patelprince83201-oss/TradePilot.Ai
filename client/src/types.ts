@@ -283,6 +283,11 @@ export interface HistoricalSimilarSetupAnalysis {
   detectedCurrentRegime?: string;
   detectedCurrentBos?: string;
   currentPatternTag?: string;
+  lookbackDaysScanned?: number;
+  strategyVersion?: string;
+  cacheHit?: boolean;
+  inconclusiveCount?: number;
+  historicalCalculationNote?: string;
   longLevelStats?: DirectionalHistoricalLevelStats;
   shortLevelStats?: DirectionalHistoricalLevelStats;
   dateRange: {

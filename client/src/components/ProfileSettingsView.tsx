@@ -185,7 +185,11 @@ export function ProfileSettingsView({
               <div className="flex justify-between py-2 border-b tp-border">
                 <span className="tp-muted">Verified Email</span>
                 <span className="tp-text">
-                  {user.emailVerified ? `${user.email} ✓ Verified` : 'Not linked'}
+                  {user.email && user.emailVerified
+                    ? `${user.email} ✓ Verified`
+                    : user.email
+                      ? `${user.email} (Unverified)`
+                      : 'Not linked'}
                 </span>
               </div>
               <div className="flex justify-between py-2 border-b tp-border">

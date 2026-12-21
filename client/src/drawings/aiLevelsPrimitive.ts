@@ -28,6 +28,7 @@ export interface AiLevelsOverlayState {
   showSl?: boolean;
   showBoxes?: boolean;
   currency?: string;
+  tickSize?: number;
   analysis: AiAnalysisResult | null;
   bars?: OhlcvBar[];
   timeframe?: Timeframe;
@@ -38,9 +39,25 @@ function currencySymbol(currency?: string): string {
   return currency === 'INR' ? '₹' : '$';
 }
 
-function formatLevelPrice(price: number, currency?: string): string {
-  const decimals = price < 10 ? 4 : 2;
-  return `${currencySymbol(currency)}${price.toFixed(decimals)}`;
+export function formatLevelPrice(price: number, currency?: string, tickSize?: number): string {
+  const absP = Math.abs(price);
+  let decimals =
+    absP < 0.0001
+      ? 8
+      : absP < 0.001
+        ? 7
+        : absP < 0.01
+          ? 6
+          : absP < 0.1
+            ? 5
+            : absP < 10
+              ? 4
+              : 2;
+  if (tickSize && Number.isFinite(tickSize) && tickSize > 0 && tickSize < 1) {
+    const tickDec = Math.max(1, Math.min(8, Math.ceil(-Math.log10(tickSize))));
+    decimals = Math.max(decimals, tickDec);
+  }
+  return `${currencySymbol(currency)}${price.toFixed(Math.min(8, decimals))}`;
 }
 
 export function resolveAiBoxSpanX(
@@ -65,7 +82,7 @@ export function resolveAiBoxSpanX(
     const lastBarX = timeToPixelX(lastBarTime, chart, bars, tfSec);
 
     // Hide boxes only when the user actually scrolled past the trade setup far into older history
-    if (lastBarX !== null && lastBarX > mediaWidth + 32) {
+    if (lastBarX !== null && lastBarX > mediaWidth + 120) {
       return null;
     }
     if (anchorX !== null) {
@@ -210,6 +227,7 @@ class AiLevelsRenderer implements ISeriesPrimitivePaneRenderer {
       // Instead, compute exact price-axis Y coordinates for TP1, TP2, and STOP LOSS
       // and push deconflicted positions to the dedicated extreme-right label strip.
       const ccy = state.currency;
+      const tick = state.tickSize;
       const rawLabels: RightLabelInput[] = [];
       if (state.showTp2 ?? true) {
         const y = series.priceToCoordinate(geom.target2);
@@ -218,7 +236,7 @@ class AiLevelsRenderer implements ISeriesPrimitivePaneRenderer {
             id: 'tp2',
             label: 'TP2',
             price: geom.target2,
-            priceText: formatLevelPrice(geom.target2, ccy),
+            priceText: formatLevelPrice(geom.target2, ccy, tick),
             color: '#16A34A',
             exactY: y,
           });
@@ -231,7 +249,7 @@ class AiLevelsRenderer implements ISeriesPrimitivePaneRenderer {
             id: 'tp1',
             label: 'TP1',
             price: geom.target1,
-            priceText: formatLevelPrice(geom.target1, ccy),
+            priceText: formatLevelPrice(geom.target1, ccy, tick),
             color: '#10B981',
             exactY: y,
           });
@@ -244,7 +262,7 @@ class AiLevelsRenderer implements ISeriesPrimitivePaneRenderer {
             id: 'sl',
             label: 'STOP LOSS',
             price: geom.stopLoss,
-            priceText: formatLevelPrice(geom.stopLoss, ccy),
+            priceText: formatLevelPrice(geom.stopLoss, ccy, tick),
             color: '#EF4444',
             exactY: y,
           });

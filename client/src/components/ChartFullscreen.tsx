@@ -21,10 +21,10 @@ export function ChartFullscreenControls({
           : 'Enter True Fullscreen Chart Mode'
       }
       aria-label={activeFullscreen ? 'Exit Chart Fullscreen' : 'Chart Fullscreen'}
-      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
+      className={`tp-press h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md border text-[11px] font-medium cursor-pointer ${
         activeFullscreen
           ? 'border-rose-500/45 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
-          : 'tp-border tp-inset tp-muted hover:tp-text hover:border-sky-500/40'
+          : 'tp-border tp-inset tp-muted hover:tp-text hover:border-sky-500/45'
       }`}
     >
       {activeFullscreen ? (

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { db } from '../db.js';
+import { hasCompletedRegistrationAuth } from './ownerIdentity.js';
 
 export type PlanId = 'free' | 'monthly' | 'annual';
 
@@ -364,16 +365,25 @@ export function reserveAnalysisCredit(params: {
   const { userId, symbol, timeframe, idempotencyKey } = params;
 
   const user = db
-    .prepare('SELECT role, email_verified, mobile_verified, is_active, abuse_status FROM users WHERE id = ?')
+    .prepare(
+      'SELECT role, email_verified, mobile_verified, authentication_methods, is_active, abuse_status FROM users WHERE id = ?'
+    )
     .get(userId) as
-    | { role: string; email_verified: number; mobile_verified: number; is_active: number; abuse_status?: string }
+    | {
+        role: string;
+        email_verified: number;
+        mobile_verified: number;
+        authentication_methods: string | null;
+        is_active: number;
+        abuse_status?: string;
+      }
     | undefined;
 
   if (!user || !user.is_active || user.abuse_status === 'SUSPENDED') {
     throw new AnalysisQuotaError(403, 'ACCOUNT_INACTIVE', 'Account is inactive or suspended.');
   }
   const isAdmin = user.role === 'admin';
-  if (!isAdmin && !user.email_verified && !user.mobile_verified) {
+  if (!isAdmin && !hasCompletedRegistrationAuth(user)) {
     throw new AnalysisQuotaError(
       403,
       'ACCOUNT_UNVERIFIED',

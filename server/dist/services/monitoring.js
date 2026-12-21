@@ -1,4 +1,4 @@
-import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat } from '../config.js';
+import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat, isWebsiteOtpPreviewEnabled, } from '../config.js';
 import { db } from '../db.js';
 import { validateResendSender, validateSmtpSender } from './authService.js';
 const SENSITIVE_KEY_PATTERN = /password|otp|token|secret|signature|authorization|cookie|api_?key|card|cvv|expiry/i;
@@ -43,7 +43,7 @@ export function logStructured(level, event, meta = {}) {
 export function validateSecurityEnvironment() {
     const errors = [];
     const warnings = [];
-    const { rawEmailProvider, emailProvider, smtpHost, smtpPort, smtpUser, smtpPass, resendApiKey, emailFrom } = getLiveEmailDeliveryConfig();
+    const { rawEmailProvider, emailProvider, smtpHost, smtpPort, smtpUser, smtpPass, resendApiKey, emailFrom, } = getLiveEmailDeliveryConfig();
     const allowedProviderInputs = new Set(['', 'auto', 'smtp', 'gmail', 'nodemailer', 'resend']);
     const isProd = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
     if (rawEmailProvider && !allowedProviderInputs.has(rawEmailProvider)) {
@@ -107,7 +107,9 @@ export function validateSecurityEnvironment() {
         }
         if (emailProvider === 'smtp') {
             if (!smtpUser || !smtpPass) {
-                warnings.push('Gmail SMTP credentials (SMTP_USER / SMTP_PASS) are not set; email OTP requires Gmail SMTP config.');
+                warnings.push(isWebsiteOtpPreviewEnabled()
+                    ? 'Gmail SMTP credentials (SMTP_USER / SMTP_PASS) are not configured. Live email delivery is inactive; using Development Website OTP Preview mode locally (set SMTP_USER & SMTP_PASS for real Gmail OTP).'
+                    : 'Gmail SMTP credentials (SMTP_USER / SMTP_PASS) are not set; email OTP delivery is unavailable until configured.');
             }
             else if (!smtpSenderValidation.valid) {
                 warnings.push(smtpSenderValidation.error);

@@ -50,21 +50,26 @@ export function SidebarDrawer<T extends string>({
       <aside
         ref={drawerRef}
         aria-label="Workspace Navigation"
-        className={`relative z-10 w-64 max-w-[82vw] h-full tp-surface border-r tp-border shadow-2xl flex flex-col transform transition-transform duration-200 ease-out ${
+        className={`relative z-10 w-64 max-w-[82vw] h-full tp-surface border-r tp-border shadow-2xl flex flex-col transform transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
           open ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="px-4 py-3 border-b tp-border flex items-center justify-between">
-          <span className="text-xs font-bold uppercase tracking-wider tp-text">
-            TradePilot Menu
-          </span>
+        <div className="px-4 h-14 border-b tp-border tp-elevated flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="w-6 h-6 rounded-md bg-gradient-to-br from-emerald-400 to-sky-500 flex items-center justify-center text-slate-950 font-bold text-[10px]">
+              TP
+            </div>
+            <span className="text-xs font-bold uppercase tracking-wider tp-text">
+              TradePilot
+            </span>
+          </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close navigation menu"
-            className="p-1 rounded-lg tp-muted hover:tp-text cursor-pointer"
+            className="tp-press h-7 w-7 inline-flex items-center justify-center rounded-lg border tp-border tp-inset tp-muted hover:tp-text cursor-pointer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -79,9 +84,9 @@ export function SidebarDrawer<T extends string>({
                   onSelectNav(item.id);
                   onClose();
                 }}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer ${
+                className={`tp-press w-full h-9 flex items-center gap-2.5 px-3 rounded-lg text-xs font-medium cursor-pointer ${
                   active
-                    ? 'bg-sky-500/15 text-sky-400 border border-sky-500/30'
+                    ? 'bg-sky-500/15 text-sky-400 border border-sky-500/35 shadow-xs'
                     : 'tp-muted hover:tp-text border border-transparent hover:bg-slate-500/10'
                 }`}
               >
