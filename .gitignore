@@ -12,3 +12,12 @@ client/node_modules/
 /blob-report/
 /playwright/.cache/
 /playwright/.auth/
+
+# Database files
+server/data/*.db
+server/data/*.sqlite
+server/data/*.sqlite3
+
+# Database backups
+*.db-wal
+*.db-shm
