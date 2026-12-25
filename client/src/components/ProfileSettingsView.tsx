@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { ConfirmationResult } from 'firebase/auth';
 import {
   Laptop,
   LogOut,
@@ -10,9 +11,16 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { api } from '../api';
+import {
+  confirmFirebasePhoneOtp,
+  isFirebaseClientConfigured,
+  resetFirebaseRecaptcha,
+  sendFirebasePhoneOtp,
+} from '../firebase';
 import { useTheme, type ThemePreference } from '../theme';
 import type { AuthSessionRecord, SecurityAuditLog, UserProfile } from '../types';
 import { LicensingConnectionsView } from './LicensingConnectionsView';
+import { NotificationSettingsCard } from './NotificationSettingsCard';
 import { ProviderHealthPanel } from './ProviderHealthPanel';
 
 interface ProfileSettingsViewProps {
@@ -46,6 +54,7 @@ export function ProfileSettingsView({
   const [linkMobileStep, setLinkMobileStep] = useState<'INPUT' | 'OTP'>('INPUT');
 
   const [smsOtpEnabled, setSmsOtpEnabled] = useState(false);
+  const linkFirebaseConfirmRef = useRef<ConfirmationResult | null>(null);
 
   const [securityMsg, setSecurityMsg] = useState('');
   const [securityErr, setSecurityErr] = useState('');
@@ -134,11 +143,20 @@ export function ProfileSettingsView({
     e.preventDefault();
     setSecurityErr('');
     setSecurityMsg('');
+    if (!isFirebaseClientConfigured()) {
+      setSecurityErr('Firebase Web SDK is not configured in client/.env.');
+      return;
+    }
     try {
-      await api.sendLinkMobileOtp(linkMobile, linkCountryCode);
+      const res = await api.sendLinkMobileOtp(linkMobile, linkCountryCode);
+      linkFirebaseConfirmRef.current = await sendFirebasePhoneOtp(
+        res.mobile,
+        'firebase-link-recaptcha-container'
+      );
       setLinkMobileStep('OTP');
-      setSecurityMsg('Mobile ownership SMS OTP sent.');
+      setSecurityMsg(`Firebase SMS OTP sent to ${res.mobile}.`);
     } catch (err) {
+      resetFirebaseRecaptcha();
       setSecurityErr(err instanceof Error ? err.message : 'Unable to send mobile OTP.');
     }
   }
@@ -147,10 +165,20 @@ export function ProfileSettingsView({
     e.preventDefault();
     setSecurityErr('');
     setSecurityMsg('');
+    if (!linkFirebaseConfirmRef.current) {
+      setSecurityErr('Please request a fresh Firebase SMS OTP first.');
+      return;
+    }
     try {
-      const res = await api.verifyLinkMobileOtp(linkMobile, linkMobileOtp, linkCountryCode);
+      const fb = await confirmFirebasePhoneOtp(linkFirebaseConfirmRef.current, linkMobileOtp);
+      const res = await api.verifyLinkMobileOtp(
+        fb.phoneNumber || linkMobile,
+        fb.idToken,
+        linkCountryCode
+      );
+      linkFirebaseConfirmRef.current = null;
       onUserUpdated?.(res.user);
-      setSecurityMsg('Verified mobile number successfully linked to your account.');
+      setSecurityMsg('Verified mobile number successfully linked to your account via Firebase.');
       setLinkMobileStep('INPUT');
       setLinkMobile('');
       setLinkMobileOtp('');
@@ -295,6 +323,9 @@ export function ProfileSettingsView({
         </div>
       </div>
 
+      {/* Free Notification System Preferences, Telegram & Push Setup */}
+      <NotificationSettingsCard user={user} onRequireAuth={onRequireAuth} />
+
       {/* Account Recovery, Active Sessions & Security Audit Logs */}
       {user && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -406,6 +437,7 @@ export function ProfileSettingsView({
                     {linkMobileStep === 'INPUT' ? 'Send OTP' : 'Verify'}
                   </button>
                 </div>
+                <div id="firebase-link-recaptcha-container" className="sr-only" />
               </form>
             )}
 

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { db } from '../db.js';
 import { findInstrument } from '../providers/catalog.js';
 import { requireAuth, type AuthenticatedRequest } from '../security.js';
+import { getLastObservedPrice } from '../services/alertEngine.js';
 import { getSubscriptionSnapshot } from '../services/subscriptions.js';
 
 export const alertsRouter = Router();
@@ -11,15 +12,16 @@ alertsRouter.use(requireAuth);
 
 const createAlertSchema = z.object({
   symbol: z.string().trim().min(1),
-  conditionType: z.enum(['PRICE_ABOVE', 'PRICE_BELOW']),
+  conditionType: z.enum(['PRICE_ABOVE', 'PRICE_BELOW', 'PRICE_CROSS']).default('PRICE_CROSS'),
   threshold: z.number().positive(),
+  referencePrice: z.number().positive().optional(),
   note: z.string().trim().max(160).optional(),
 });
 
 alertsRouter.get('/', (req: AuthenticatedRequest, res) => {
   const alerts = db
     .prepare(
-      'SELECT id, symbol, market, condition_type, threshold, status, note, last_triggered_at, created_at FROM alerts WHERE user_id = ? ORDER BY created_at DESC'
+      'SELECT id, symbol, market, condition_type, threshold, reference_price, status, note, last_triggered_at, created_at FROM alerts WHERE user_id = ? ORDER BY created_at DESC'
     )
     .all(req.user!.userId);
 
@@ -45,13 +47,15 @@ alertsRouter.post('/', (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const plan = getSubscriptionSnapshot(req.user!.userId).plan;
+  const userId = req.user!.userId;
+  const plan = getSubscriptionSnapshot(userId).plan;
 
-  const activeCount = db
-    .prepare("SELECT COUNT(*) as cnt FROM alerts WHERE user_id = ? AND status = 'active'")
-    .get(req.user!.userId) as { cnt: number };
+  // Exclude active alerts for this symbol because creating an alert replaces any prior active alert for the same instrument
+  const otherSymbolsCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM alerts WHERE user_id = ? AND status = 'active' AND symbol != ?")
+    .get(userId, inst.symbol) as { cnt: number };
 
-  if (req.user!.role !== 'admin' && activeCount.cnt >= plan.maxActiveAlerts) {
+  if (req.user!.role !== 'admin' && otherSymbolsCount.cnt >= plan.maxActiveAlerts) {
     res.status(403).json({
       error: `Active alert limit reached (${plan.maxActiveAlerts}) for your ${plan.name} plan.`,
     });
@@ -60,32 +64,62 @@ alertsRouter.post('/', (req: AuthenticatedRequest, res) => {
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
-    'INSERT INTO alerts (id, user_id, symbol, market, condition_type, threshold, status, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-  ).run(
-    id,
-    req.user!.userId,
-    inst.symbol,
-    inst.market,
-    parsed.data.conditionType,
-    parsed.data.threshold,
-    'active',
-    parsed.data.note || null,
-    now
-  );
+  const resolvedRefPrice =
+    parsed.data.referencePrice !== undefined
+      ? parsed.data.referencePrice
+      : getLastObservedPrice(inst.symbol);
+
+  let replaced = false;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const delRes = db
+      .prepare("DELETE FROM alerts WHERE user_id = ? AND symbol = ? AND status = 'active'")
+      .run(userId, inst.symbol);
+    replaced = Number(delRes.changes) > 0;
+
+    db.prepare(
+      'INSERT INTO alerts (id, user_id, symbol, market, condition_type, threshold, reference_price, status, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      userId,
+      inst.symbol,
+      inst.market,
+      parsed.data.conditionType,
+      parsed.data.threshold,
+      resolvedRefPrice,
+      'active',
+      parsed.data.note || null,
+      now
+    );
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   res.status(201).json({
+    replaced,
     alert: {
       id,
       symbol: inst.symbol,
       market: inst.market,
       condition_type: parsed.data.conditionType,
       threshold: parsed.data.threshold,
+      reference_price: resolvedRefPrice,
       status: 'active',
       note: parsed.data.note || null,
       created_at: now,
     },
   });
+});
+
+alertsRouter.delete('/symbol/:symbol', (req: AuthenticatedRequest, res) => {
+  const inst = findInstrument(String(req.params.symbol));
+  const symbolKey = inst?.symbol || String(req.params.symbol).toUpperCase();
+  const result = db
+    .prepare("DELETE FROM alerts WHERE user_id = ? AND symbol = ? AND status = 'active'")
+    .run(req.user!.userId, symbolKey);
+  res.json({ ok: true, deleted: Number(result.changes) });
 });
 
 alertsRouter.delete('/:id', (req: AuthenticatedRequest, res) => {

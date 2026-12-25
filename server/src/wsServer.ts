@@ -9,7 +9,12 @@ import {
   validateAndSanitizeBars,
 } from './providers/deltaProvider.js';
 import { ALL_TIMEFRAMES, getMarketSessionInfo, type OhlcvBar, type Timeframe } from './providers/types.js';
-import { evaluateAlertsForQuotes } from './services/alertEngine.js';
+import {
+  evaluateAlertsForLivePrice,
+  evaluateAlertsForQuotes,
+  type TriggeredAlertEvent,
+} from './services/alertEngine.js';
+import { setRealtimeNotificationDispatcher } from './services/notificationService.js';
 import { verifySessionToken } from './security.js';
 import { logStructured } from './services/monitoring.js';
 
@@ -67,6 +72,30 @@ export function attachWebSocketServer(server: HttpServer): () => void {
   wss.on('error', (err) => {
     logStructured('warn', 'WS_SERVER_ERROR', { message: err.message });
   });
+
+  setRealtimeNotificationDispatcher((userId, payload) => {
+    const serialized = JSON.stringify(payload);
+    for (const c of clients) {
+      if (c.ws.readyState === WebSocket.OPEN && c.userId === userId) {
+        safeWsSend(c.ws, serialized);
+      }
+    }
+  });
+
+  function broadcastTriggeredAlerts(triggered: TriggeredAlertEvent[]): void {
+    if (triggered.length === 0) return;
+    for (const evt of triggered) {
+      const alertMsg = JSON.stringify({
+        type: 'ALERT_TRIGGERED',
+        event: evt,
+      });
+      for (const client of clients) {
+        if (client.ws.readyState === WebSocket.OPEN && client.userId === evt.userId) {
+          safeWsSend(client.ws, alertMsg);
+        }
+      }
+    }
+  }
 
   function getNeededDeltaChannels(): {
     channels: Set<string>;
@@ -266,6 +295,17 @@ export function attachWebSocketServer(server: HttpServer): () => void {
             c.ws.send(outDirect);
           }
         }
+
+        // Evaluate active price alerts immediately on live incoming candle tick
+        const tickTriggered = evaluateAlertsForLivePrice({
+          symbol: inst.symbol,
+          market: inst.market,
+          displayName: inst.displayName,
+          currency: inst.quoteCurrency,
+          price: bar.close,
+          timestamp: lastUpdatedIso,
+        });
+        broadcastTriggeredAlerts(tickTriggered);
       } catch {
         // Ignore malformed frame
       }
@@ -422,19 +462,7 @@ export function attachWebSocketServer(server: HttpServer): () => void {
       }
 
       const triggered = evaluateAlertsForQuotes(quotes);
-      if (triggered.length > 0) {
-        for (const evt of triggered) {
-          const alertMsg = JSON.stringify({
-            type: 'ALERT_TRIGGERED',
-            event: evt,
-          });
-          for (const client of clients) {
-            if (client.ws.readyState === WebSocket.OPEN && client.userId === evt.userId) {
-              client.ws.send(alertMsg);
-            }
-          }
-        }
-      }
+      broadcastTriggeredAlerts(triggered);
     } catch {
       // Upstream temporarily unavailable; never broadcast fake ticks
     } finally {
@@ -444,6 +472,7 @@ export function attachWebSocketServer(server: HttpServer): () => void {
 
   return () => {
     closingServer = true;
+    setRealtimeNotificationDispatcher(null);
     clearInterval(interval);
     clearInterval(clientHeartbeatTimer);
     if (deltaReconnectTimer) clearTimeout(deltaReconnectTimer);

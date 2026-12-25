@@ -33,6 +33,10 @@ import type {
   NewsCategory,
   TradeJournalEntry,
   ChartOverlaysState,
+  NotificationPreferences,
+  NotificationChannelStatus,
+  NotificationsListResponse,
+  UserNotificationRecord,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -74,28 +78,16 @@ export const api = {
     request<{
       ok: boolean;
       emailProvider?: 'smtp' | 'resend';
-      emailOtpPrimary: 'WEBSITE_PREVIEW' | 'GMAIL_SMTP' | 'RESEND_HTTPS';
+      emailOtpPrimary: 'GMAIL_SMTP' | 'RESEND_HTTPS';
       emailConfigured: boolean;
       emailDomainVerified?: boolean | null;
       smsOtpEnabled: boolean;
-      smsProviderActive: 'preview' | 'msg91' | 'twilio' | 'none';
-      websiteOtpPreviewEnabled?: boolean;
+      smsProviderActive: 'firebase' | 'none';
+      firebaseProjectId?: string | null;
       demoLoginEnabled: boolean;
-      demoOtpPreviewEnabled: boolean;
       otpExpirySeconds: number;
       resendCooldownSeconds: number;
     }>('/auth/capabilities'),
-  revealWebsitePreviewOtp: (challengeId: string) =>
-    request<{
-      ok: boolean;
-      otp: string;
-      expiresAt: string;
-      identifierMasked: string;
-      purpose: string;
-    }>('/auth/in-app-otp/reveal', {
-      method: 'POST',
-      body: JSON.stringify({ challengeId }),
-    }),
   me: () => request<{ user: UserProfile }>('/auth/me'),
   login: (email: string, password: string, rememberMe = true) =>
     request<{ user: UserProfile }>('/auth/login', {
@@ -114,8 +106,6 @@ export const api = {
       requiresVerification: boolean;
       email: string;
       phone?: string;
-      previewMode?: boolean;
-      challengeId?: string;
       expiresAt: string;
       expiresInSeconds: number;
       cooldownSeconds: number;
@@ -133,8 +123,6 @@ export const api = {
   resendEmailOtp: (email: string) =>
     request<{
       ok: boolean;
-      previewMode?: boolean;
-      challengeId?: string;
       expiresAt: string;
       expiresInSeconds: number;
       cooldownSeconds: number;
@@ -166,9 +154,8 @@ export const api = {
   sendMobileOtp: (mobile: string, purpose: 'REGISTER_MOBILE' | 'LOGIN_MOBILE', countryCode?: string) =>
     request<{
       ok: boolean;
+      provider: 'firebase';
       mobile: string;
-      previewMode?: boolean;
-      challengeId?: string;
       expiresAt: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
@@ -185,9 +172,8 @@ export const api = {
   ) =>
     request<{
       ok: boolean;
+      provider: 'firebase';
       mobile: string;
-      previewMode?: boolean;
-      challengeId?: string;
       expiresAt: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
@@ -199,7 +185,7 @@ export const api = {
     }),
   verifyMobileOtp: (
     mobile: string,
-    otp: string,
+    idToken: string,
     purpose: 'REGISTER_MOBILE' | 'LOGIN_MOBILE',
     countryCode?: string
   ) =>
@@ -208,13 +194,10 @@ export const api = {
       verificationToken?: string;
       user?: UserProfile;
       isNewAccount?: boolean;
-    }>(
-      '/auth/mobile/verify-otp',
-      {
-        method: 'POST',
-        body: JSON.stringify({ mobile, otp, purpose, ...(countryCode ? { countryCode } : {}) }),
-      }
-    ),
+    }>('/auth/mobile/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({ mobile, idToken, purpose, ...(countryCode ? { countryCode } : {}) }),
+    }),
   completeMobileRegister: (verificationToken: string, name: string, password?: string) =>
     request<{ user: UserProfile }>('/auth/mobile/complete-register', {
       method: 'POST',
@@ -227,8 +210,7 @@ export const api = {
   forgotSendOtp: (channel: 'email' | 'mobile', identifier: string, countryCode?: string) =>
     request<{
       ok: boolean;
-      previewMode?: boolean;
-      challengeId?: string;
+      provider?: 'firebase';
       expiresAt?: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
@@ -241,7 +223,7 @@ export const api = {
   forgotResetPassword: (
     channel: 'email' | 'mobile',
     identifier: string,
-    otp: string,
+    otpOrIdToken: string,
     newPassword: string,
     countryCode?: string
   ) =>
@@ -250,7 +232,7 @@ export const api = {
       body: JSON.stringify({
         channel,
         identifier,
-        otp,
+        ...(channel === 'mobile' ? { idToken: otpOrIdToken } : { otp: otpOrIdToken }),
         newPassword,
         ...(countryCode ? { countryCode } : {}),
       }),
@@ -273,6 +255,7 @@ export const api = {
   sendLinkMobileOtp: (mobile: string, countryCode?: string) =>
     request<{
       ok: boolean;
+      provider: 'firebase';
       mobile: string;
       expiresAt: string;
       deliveryMode: string;
@@ -280,10 +263,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mobile, ...(countryCode ? { countryCode } : {}) }),
     }),
-  verifyLinkMobileOtp: (mobile: string, otp: string, countryCode?: string) =>
+  verifyLinkMobileOtp: (mobile: string, idToken: string, countryCode?: string) =>
     request<{ ok: boolean; user: UserProfile }>('/auth/link/mobile/verify', {
       method: 'POST',
-      body: JSON.stringify({ mobile, otp, ...(countryCode ? { countryCode } : {}) }),
+      body: JSON.stringify({ mobile, idToken, ...(countryCode ? { countryCode } : {}) }),
     }),
   sendRecoveryOtp: (email: string) =>
     request<{ ok: boolean; deliveryMode: string }>(
@@ -379,8 +362,9 @@ export const api = {
         id: string;
         symbol: string;
         market: string;
-        condition_type: 'PRICE_ABOVE' | 'PRICE_BELOW';
+        condition_type: 'PRICE_ABOVE' | 'PRICE_BELOW' | 'PRICE_CROSS';
         threshold: number;
+        reference_price?: number | null;
         status: string;
         note: string | null;
         last_triggered_at: string | null;
@@ -397,10 +381,29 @@ export const api = {
     }>('/alerts'),
   createAlert: (payload: {
     symbol: string;
-    conditionType: 'PRICE_ABOVE' | 'PRICE_BELOW';
+    conditionType: 'PRICE_ABOVE' | 'PRICE_BELOW' | 'PRICE_CROSS';
     threshold: number;
+    referencePrice?: number;
     note?: string;
-  }) => request<{ alert: unknown }>('/alerts', { method: 'POST', body: JSON.stringify(payload) }),
+  }) =>
+    request<{
+      replaced?: boolean;
+      alert: {
+        id: string;
+        symbol: string;
+        market: string;
+        condition_type: 'PRICE_ABOVE' | 'PRICE_BELOW' | 'PRICE_CROSS';
+        threshold: number;
+        reference_price?: number | null;
+        status: string;
+        note: string | null;
+        created_at: string;
+      };
+    }>('/alerts', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteActiveAlertForSymbol: (symbol: string) =>
+    request<{ ok: boolean; deleted: number }>(`/alerts/symbol/${encodeURIComponent(symbol)}`, {
+      method: 'DELETE',
+    }),
   deleteAlert: (id: string) =>
     request<{ ok: boolean }>(`/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
@@ -675,4 +678,69 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getAdminAuditLogs: () => request<{ logs: SecurityAuditLog[] }>('/admin/audit-logs'),
+
+  // Free Notification System (In-App, Browser Push, Email, Sound)
+  getNotifications: (limit = 40) =>
+    request<NotificationsListResponse>(`/notifications?limit=${limit}`),
+  getNotificationPreferences: () =>
+    request<{
+      preferences: NotificationPreferences;
+      channelStatus: NotificationChannelStatus;
+    }>('/notifications/preferences'),
+  updateNotificationPreferences: (
+    payload: Partial<Pick<NotificationPreferences, 'emailEnabled' | 'pushEnabled' | 'inAppEnabled' | 'soundEnabled'>>
+  ) =>
+    request<{
+      preferences: NotificationPreferences;
+      channelStatus: NotificationChannelStatus;
+    }>('/notifications/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  markNotificationRead: (id: string) =>
+    request<{ ok: boolean; unreadCount: number }>(`/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'PATCH',
+    }),
+  markAllNotificationsRead: () =>
+    request<{ ok: boolean; markedCount: number; unreadCount: number }>('/notifications/read-all', {
+      method: 'POST',
+    }),
+  deleteNotification: (id: string) =>
+    request<{ ok: boolean; unreadCount: number }>(`/notifications/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getVapidPublicKey: () =>
+    request<{ publicKey: string; subject: string }>('/notifications/push/vapid-public-key'),
+  subscribePush: (subscription: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
+    request<{ ok: boolean; subscriptionId: string; subscriptionCount: number }>(
+      '/notifications/push/subscribe',
+      {
+        method: 'POST',
+        body: JSON.stringify(subscription),
+      }
+    ),
+  unsubscribePush: (endpoint?: string) =>
+    request<{ ok: boolean; removed: number }>('/notifications/push/subscribe', {
+      method: 'DELETE',
+      body: JSON.stringify(endpoint ? { endpoint } : {}),
+    }),
+  sendTestNotification: (symbol?: string) =>
+    request<{
+      ok: boolean;
+      notification: UserNotificationRecord | null;
+      channels: { inApp: string; email: string; push: string; telegram?: string };
+    }>('/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify(symbol ? { symbol } : {}),
+    }),
+  sendTelegramTest: () =>
+    request<{
+      ok: boolean;
+      telegramConfigured: boolean;
+      messageId: number | null;
+      deliveredAt: string;
+      message: string;
+    }>('/notifications/telegram/test', {
+      method: 'POST',
+    }),
 };

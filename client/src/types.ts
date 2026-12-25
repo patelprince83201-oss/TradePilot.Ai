@@ -251,6 +251,9 @@ export interface DirectionalHistoricalLevelStats {
   tp1HitRatePct: number | null;
   tp2HitRatePct: number | null;
   slHitRatePct: number | null;
+  avgProfitPct?: number | null;
+  avgLossPct?: number | null;
+  expectancyPct?: number | null;
   medianMfeAtr: number;
   medianMaeAtr: number;
   medianMfePct: number;
@@ -282,6 +285,7 @@ export interface HistoricalSimilarSetupAnalysis {
   averageSimilarityScore?: number | null;
   detectedCurrentRegime?: string;
   detectedCurrentBos?: string;
+  detectedCurrentSweep?: string;
   currentPatternTag?: string;
   lookbackDaysScanned?: number;
   strategyVersion?: string;
@@ -319,6 +323,7 @@ export interface AiAnalysisResult {
   mode: 'QUANTITATIVE_ENGINE' | 'GEMINI_LLM_ENHANCED';
   signal: 'LONG' | 'SHORT' | 'WAIT';
   direction?: 'LONG' | 'SHORT' | 'WAIT';
+  probabilityStatus?: 'BULLISH_DOMINANT' | 'BEARISH_DOMINANT' | 'NO_CLEAR_SETUP' | 'INSUFFICIENT_DATA';
   entryTime?: number;
   currentMarketPrice?: number;
   entryType?: 'IMMEDIATE' | 'CONDITIONAL_CONFIRMATION' | null;
@@ -889,4 +894,55 @@ export interface AdminUserDetailResponse {
     created_at: string;
     paid_at: string | null;
   }>;
+}
+
+export interface NotificationPreferences {
+  emailEnabled: boolean;
+  pushEnabled: boolean;
+  inAppEnabled: boolean;
+  soundEnabled: boolean;
+  smsEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface UserNotificationRecord {
+  id: string;
+  alertEventId: string | null;
+  symbol: string;
+  title: string;
+  message: string;
+  conditionLabel: string | null;
+  targetPrice: number | null;
+  triggeredPrice: number | null;
+  currency: string | null;
+  isRead: boolean;
+  readAt: string | null;
+  channels: {
+    inApp?: string;
+    email?: string;
+    push?: string;
+    telegram?: string;
+  };
+  createdAt: string;
+}
+
+export interface NotificationChannelStatus {
+  identifiedEmail: string | null;
+  emailVerified: boolean;
+  emailProviderConfigured: boolean;
+  emailProviderName: 'smtp' | 'resend';
+  freeEmailDailyUsed: number;
+  freeEmailDailyLimit: number;
+  pushConfigured: boolean;
+  pushSubscriptionCount: number;
+  telegramConfigured?: boolean;
+  smsAvailable: boolean;
+  smsNotice: string;
+}
+
+export interface NotificationsListResponse {
+  notifications: UserNotificationRecord[];
+  unreadCount: number;
+  preferences: NotificationPreferences;
+  channelStatus: NotificationChannelStatus;
 }

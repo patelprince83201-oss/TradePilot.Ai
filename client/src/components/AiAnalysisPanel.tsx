@@ -607,6 +607,122 @@ export const AiAnalysisPanel = memo(function AiAnalysisPanel({
                 <WinRateGauge analysis={activeAnalysis.similarSetupAnalysis} />
               )}
 
+              {/* 1B. Dynamic Probability Boxes (Dominant probability box scales dynamically in size & prominence) */}
+              {activeAnalysis.similarSetupAnalysis && (() => {
+                const sim = activeAnalysis.similarSetupAnalysis;
+                const isInsuff =
+                  activeAnalysis.probabilityStatus === 'INSUFFICIENT_DATA' ||
+                  sim.insufficientData ||
+                  sim.bullishPct === null ||
+                  sim.bearishPct === null;
+
+                if (isInsuff) {
+                  return (
+                    <div
+                      data-testid="dynamic-probability-boxes"
+                      className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-1 text-center"
+                    >
+                      <div className="text-xs font-mono font-bold text-amber-400 uppercase tracking-wider">
+                        INSUFFICIENT DATA
+                      </div>
+                      <p className="text-[10px] tp-muted leading-snug">
+                        {sim.insufficientReason ||
+                          `Found ${sim.validClassifiedOutcomes} valid 6M setup(s); minimum ${sim.minimumSampleSize} required. No forced probability or trade generated.`}
+                      </p>
+                    </div>
+                  );
+                }
+
+                const bullP = sim.bullishPct!;
+                const bearP = sim.bearishPct!;
+                const bullDom = bullP >= 51 && bullP > bearP;
+                const bearDom = bearP >= 51 && bearP > bullP;
+                const noClear = !bullDom && !bearDom;
+
+                // Clamp flex weights cleanly while keeping higher-probability box visibly wider & taller
+                const bullFlex = bullDom
+                  ? Math.max(58, Math.min(76, bullP))
+                  : bearDom
+                    ? Math.max(24, Math.min(42, bullP))
+                    : 50;
+                const bearFlex = 100 - bullFlex;
+
+                return (
+                  <div data-testid="dynamic-probability-boxes" className="space-y-1.5">
+                    {noClear && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-center text-[11px] font-mono font-bold text-amber-400">
+                        NO CLEAR SETUP — Neither Bullish nor Bearish Probability Exceeds 50%
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      {/* Green Bullish Box */}
+                      <div
+                        data-testid="prob-box-bullish"
+                        style={{ flex: `${bullFlex} 1 0%` }}
+                        className={`rounded-xl border transition-all duration-500 ease-out flex flex-col justify-between ${
+                          bullDom
+                            ? 'border-emerald-400/70 bg-gradient-to-br from-emerald-500/22 to-emerald-500/8 p-3 min-h-[86px] shadow-md shadow-emerald-950/30 ring-1 ring-emerald-500/35'
+                            : 'border-emerald-500/30 bg-emerald-500/8 p-2 min-h-[68px] opacity-85'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-mono font-bold text-emerald-400 uppercase">
+                            Bullish
+                          </span>
+                          {bullDom && (
+                            <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 uppercase">
+                              BUY PLAN
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className={`font-mono font-extrabold text-emerald-400 tabular-nums ${
+                            bullDom ? 'text-xl' : 'text-sm'
+                          }`}
+                        >
+                          {bullP.toFixed(1)}%
+                        </div>
+                        <div className="text-[9px] font-mono tp-muted">
+                          {sim.bullishCount} wins
+                        </div>
+                      </div>
+
+                      {/* Red Bearish Box */}
+                      <div
+                        data-testid="prob-box-bearish"
+                        style={{ flex: `${bearFlex} 1 0%` }}
+                        className={`rounded-xl border transition-all duration-500 ease-out flex flex-col justify-between ${
+                          bearDom
+                            ? 'border-rose-400/70 bg-gradient-to-br from-rose-500/22 to-rose-500/8 p-3 min-h-[86px] shadow-md shadow-rose-950/30 ring-1 ring-rose-500/35'
+                            : 'border-rose-500/30 bg-rose-500/8 p-2 min-h-[68px] opacity-85'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-mono font-bold text-rose-400 uppercase">
+                            Bearish
+                          </span>
+                          {bearDom && (
+                            <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-rose-500 text-white uppercase">
+                              SELL PLAN
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className={`font-mono font-extrabold text-rose-400 tabular-nums ${
+                            bearDom ? 'text-xl' : 'text-sm'
+                          }`}
+                        >
+                          {bearP.toFixed(1)}%
+                        </div>
+                        <div className="text-[9px] font-mono tp-muted">
+                          {sim.bearishCount} wins
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* 2. Primary Trade Setup Intelligence Hero (Signal, Confidence, R:R, Entry, TP1, TP2, SL, S/R, Indicators) */}
               <div className="rounded-xl border tp-border tp-inset p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -619,8 +735,10 @@ export const AiAnalysisPanel = memo(function AiAnalysisPanel({
                       {activeAnalysis.signal === 'LONG' && <TrendingUp className="w-3.5 h-3.5" />}
                       {activeAnalysis.signal === 'SHORT' && <TrendingDown className="w-3.5 h-3.5" />}
                       {activeAnalysis.signal === 'WAIT'
-                        ? 'WAIT / NO TRADE'
-                        : `${activeAnalysis.signal} SETUP`}
+                        ? activeAnalysis.probabilityStatus === 'INSUFFICIENT_DATA'
+                          ? 'INSUFFICIENT DATA'
+                          : 'NO CLEAR SETUP'
+                        : `${activeAnalysis.signal === 'LONG' ? 'BUY' : 'SELL'} · ${activeAnalysis.signal}`}
                     </span>
                     {activeAnalysis.entryType && (
                       <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-400">
@@ -849,43 +967,84 @@ export const AiAnalysisPanel = memo(function AiAnalysisPanel({
                   ) : (
                     <>
                       {activeAnalysis.historicalLevelStats && (
-                        <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
-                          <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-2">
-                            <span className="text-emerald-400 block text-[9px]">TP1 Hit Rate</span>
-                            <strong className="tp-text text-xs">
-                              {activeAnalysis.historicalLevelStats.tp1HitRatePct !== null
-                                ? `${activeAnalysis.historicalLevelStats.tp1HitRatePct}%`
-                                : 'N/A'}
-                            </strong>
-                            <span className="block text-[9px] tp-dim">
-                              {activeAnalysis.historicalLevelStats.tp1HitCount}/
-                              {activeAnalysis.historicalLevelStats.validTrades} hits
-                            </span>
+                        <div className="space-y-1.5">
+                          <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
+                            <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-2">
+                              <span className="text-emerald-400 block text-[9px]">TP1 Win Rate</span>
+                              <strong className="tp-text text-xs">
+                                {activeAnalysis.historicalLevelStats.tp1HitRatePct !== null
+                                  ? `${activeAnalysis.historicalLevelStats.tp1HitRatePct}%`
+                                  : 'N/A'}
+                              </strong>
+                              <span className="block text-[9px] tp-dim">
+                                {activeAnalysis.historicalLevelStats.tp1HitCount}/
+                                {activeAnalysis.historicalLevelStats.validTrades} hits
+                              </span>
+                            </div>
+                            <div className="rounded border border-emerald-500/30 bg-emerald-500/5 p-2">
+                              <span className="text-emerald-300 block text-[9px]">TP2 Win Rate</span>
+                              <strong className="tp-text text-xs">
+                                {activeAnalysis.historicalLevelStats.tp2HitRatePct !== null
+                                  ? `${activeAnalysis.historicalLevelStats.tp2HitRatePct}%`
+                                  : 'N/A'}
+                              </strong>
+                              <span className="block text-[9px] tp-dim">
+                                {activeAnalysis.historicalLevelStats.tp2HitCount}/
+                                {activeAnalysis.historicalLevelStats.validTrades} hits
+                              </span>
+                            </div>
+                            <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2">
+                              <span className="text-rose-400 block text-[9px]">SL Hit Rate</span>
+                              <strong className="tp-text text-xs">
+                                {activeAnalysis.historicalLevelStats.slHitRatePct !== null
+                                  ? `${activeAnalysis.historicalLevelStats.slHitRatePct}%`
+                                  : 'N/A'}
+                              </strong>
+                              <span className="block text-[9px] tp-dim">
+                                {activeAnalysis.historicalLevelStats.slHitCount}/
+                                {activeAnalysis.historicalLevelStats.validTrades} hits
+                              </span>
+                            </div>
                           </div>
-                          <div className="rounded border border-emerald-500/30 bg-emerald-500/5 p-2">
-                            <span className="text-emerald-300 block text-[9px]">TP2 Hit Rate</span>
-                            <strong className="tp-text text-xs">
-                              {activeAnalysis.historicalLevelStats.tp2HitRatePct !== null
-                                ? `${activeAnalysis.historicalLevelStats.tp2HitRatePct}%`
-                                : 'N/A'}
-                            </strong>
-                            <span className="block text-[9px] tp-dim">
-                              {activeAnalysis.historicalLevelStats.tp2HitCount}/
-                              {activeAnalysis.historicalLevelStats.validTrades} hits
-                            </span>
-                          </div>
-                          <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2">
-                            <span className="text-rose-400 block text-[9px]">SL Hit Rate</span>
-                            <strong className="tp-text text-xs">
-                              {activeAnalysis.historicalLevelStats.slHitRatePct !== null
-                                ? `${activeAnalysis.historicalLevelStats.slHitRatePct}%`
-                                : 'N/A'}
-                            </strong>
-                            <span className="block text-[9px] tp-dim">
-                              {activeAnalysis.historicalLevelStats.slHitCount}/
-                              {activeAnalysis.historicalLevelStats.validTrades} hits
-                            </span>
-                          </div>
+
+                          {(activeAnalysis.historicalLevelStats.avgProfitPct !== null ||
+                            activeAnalysis.historicalLevelStats.avgLossPct !== null) && (
+                            <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
+                              <div className="rounded border tp-border tp-surface p-2">
+                                <span className="tp-dim block text-[9px]">Avg Profit</span>
+                                <strong className="text-emerald-400">
+                                  {activeAnalysis.historicalLevelStats.avgProfitPct !== null &&
+                                  activeAnalysis.historicalLevelStats.avgProfitPct !== undefined
+                                    ? `+${activeAnalysis.historicalLevelStats.avgProfitPct}%`
+                                    : 'N/A'}
+                                </strong>
+                              </div>
+                              <div className="rounded border tp-border tp-surface p-2">
+                                <span className="tp-dim block text-[9px]">Avg Loss</span>
+                                <strong className="text-rose-400">
+                                  {activeAnalysis.historicalLevelStats.avgLossPct !== null &&
+                                  activeAnalysis.historicalLevelStats.avgLossPct !== undefined
+                                    ? `${activeAnalysis.historicalLevelStats.avgLossPct}%`
+                                    : 'N/A'}
+                                </strong>
+                              </div>
+                              <div className="rounded border tp-border tp-surface p-2">
+                                <span className="tp-dim block text-[9px]">Net Expectancy</span>
+                                <strong
+                                  className={
+                                    (activeAnalysis.historicalLevelStats.expectancyPct ?? 0) >= 0
+                                      ? 'text-emerald-400'
+                                      : 'text-rose-400'
+                                  }
+                                >
+                                  {activeAnalysis.historicalLevelStats.expectancyPct !== null &&
+                                  activeAnalysis.historicalLevelStats.expectancyPct !== undefined
+                                    ? `${activeAnalysis.historicalLevelStats.expectancyPct >= 0 ? '+' : ''}${activeAnalysis.historicalLevelStats.expectancyPct}%`
+                                    : 'N/A'}
+                                </strong>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
 

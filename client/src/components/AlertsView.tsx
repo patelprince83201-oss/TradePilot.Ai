@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Bell, BellRing, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { MarketInstrument, QuoteSnapshot, UserProfile } from '../types';
+import { NotificationSettingsCard } from './NotificationSettingsCard';
 
 interface AlertsViewProps {
   instrument: MarketInstrument;
@@ -15,7 +16,7 @@ export function AlertsView({ instrument, quote, user, onRequireAuth }: AlertsVie
     Array<{
       id: string;
       symbol: string;
-      condition_type: 'PRICE_ABOVE' | 'PRICE_BELOW';
+      condition_type: 'PRICE_ABOVE' | 'PRICE_BELOW' | 'PRICE_CROSS';
       threshold: number;
       status: string;
       note: string | null;
@@ -103,6 +104,15 @@ export function AlertsView({ instrument, quote, user, onRequireAuth }: AlertsVie
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="lg:col-span-3">
+        <NotificationSettingsCard
+          user={user}
+          symbol={instrument.symbol}
+          compact
+          onRequireAuth={onRequireAuth}
+        />
+      </div>
+
       <form
         onSubmit={handleCreate}
         className="rounded-xl border tp-border tp-surface p-5 space-y-4"
@@ -189,7 +199,12 @@ export function AlertsView({ instrument, quote, user, onRequireAuth }: AlertsVie
                     <div className="flex items-center gap-2">
                       <span className="font-mono font-semibold text-sm tp-text">{a.symbol}</span>
                       <span className="text-xs tp-muted font-mono">
-                        {a.condition_type === 'PRICE_ABOVE' ? '≥' : '≤'} {a.threshold}
+                        {a.condition_type === 'PRICE_CROSS'
+                          ? '⇄'
+                          : a.condition_type === 'PRICE_ABOVE'
+                            ? '≥'
+                            : '≤'}{' '}
+                        {a.threshold}
                       </span>
                       <span
                         className={`text-[10px] font-mono px-2 py-0.5 rounded uppercase ${

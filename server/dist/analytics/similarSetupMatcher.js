@@ -40,6 +40,27 @@ function causalTrendAndBos(bars, idx) {
     }
     return { trendStructure, bosSignal };
 }
+function detectCausalLiquiditySweep(bars, idx) {
+    if (idx < 10)
+        return 'NONE';
+    const lookbackStart = Math.max(0, idx - 20);
+    let priorLow = Infinity;
+    let priorHigh = -Infinity;
+    for (let p = lookbackStart; p < idx; p++) {
+        if (bars[p].low < priorLow)
+            priorLow = bars[p].low;
+        if (bars[p].high > priorHigh)
+            priorHigh = bars[p].high;
+    }
+    const b = bars[idx];
+    const sweepBull = b.low < priorLow && b.close > priorLow;
+    const sweepBear = b.high > priorHigh && b.close < priorHigh;
+    if (sweepBull && !sweepBear)
+        return 'BULLISH_SWEEP';
+    if (sweepBear && !sweepBull)
+        return 'BEARISH_SWEEP';
+    return 'NONE';
+}
 function detectCausalSetupRegime(params) {
     const { idx, bars, emaStack, rsi, macdHist, prevMacdHist, supportDistAtr, resistanceDistAtr, candleBias, bosSignal, } = params;
     const b = bars[idx];
@@ -153,7 +174,8 @@ function buildFingerprintAt(idx, bars, series) {
     const bodyPct = (b.close - b.open) / range;
     const candleBias = bodyPct >= 0.35 ? 'BULLISH' : bodyPct <= -0.35 ? 'BEARISH' : 'NEUTRAL';
     const { trendStructure, bosSignal } = causalTrendAndBos(bars, idx);
-    const { setupRegime, patternTag } = detectCausalSetupRegime({
+    const liquiditySweep = detectCausalLiquiditySweep(bars, idx);
+    const { setupRegime, patternTag: basePatternTag } = detectCausalSetupRegime({
         idx,
         bars,
         emaStack,
@@ -165,6 +187,11 @@ function buildFingerprintAt(idx, bars, series) {
         candleBias,
         bosSignal,
     });
+    const patternTag = liquiditySweep === 'BULLISH_SWEEP'
+        ? `${basePatternTag} + Liquidity Sweep`
+        : liquiditySweep === 'BEARISH_SWEEP'
+            ? `${basePatternTag} + Sweep High`
+            : basePatternTag;
     return {
         barIndex: idx,
         time: b.time,
@@ -185,6 +212,7 @@ function buildFingerprintAt(idx, bars, series) {
         candleBias,
         setupRegime,
         bosSignal,
+        liquiditySweep,
         patternTag,
     };
 }
@@ -213,16 +241,18 @@ export function computeSetupSimilarity(a, b) {
     else {
         earned += a.aboveEma50 === b.aboveEma50 ? 2.5 : 0;
     }
-    // 2. Breakout / Reversal regime & BOS/CHoCH (14 pts)
+    // 2. Breakout / Reversal regime, BOS/CHoCH & Liquidity Sweeps (14 pts)
     possible += 14;
     const aReg = a.setupRegime ?? 'RANGE';
     const bReg = b.setupRegime ?? 'RANGE';
     if (aReg === bReg)
-        earned += 10;
+        earned += 8;
     else if (aReg === 'RANGE' || bReg === 'RANGE')
-        earned += 3;
+        earned += 2.5;
     if ((a.bosSignal ?? 'NONE') === (b.bosSignal ?? 'NONE'))
-        earned += 4;
+        earned += 3.5;
+    if ((a.liquiditySweep ?? 'NONE') === (b.liquiditySweep ?? 'NONE'))
+        earned += 2.5;
     // 3. RSI proximity & zone (16 pts)
     possible += 16;
     const rsiDiff = Math.abs(a.rsi14 - b.rsi14);
@@ -479,6 +509,9 @@ function simulateMatchedTradesForDirection(params) {
     let unresolvedCount = 0;
     let oosTp1Hits = 0;
     let oosSlHits = 0;
+    let winReturnSumPct = 0;
+    let lossReturnAbsSumPct = 0;
+    const roundTripCostPct = (costAppliedBps / 10000) * 100;
     matched.forEach((m, idx) => {
         const entry = m.fp.close;
         const atr = m.fp.atr14;
@@ -575,11 +608,16 @@ function simulateMatchedTradesForDirection(params) {
                 tp2HitCount += 1;
             if (idx >= oosStartIdx)
                 oosTp1Hits += 1;
+            const targetAtr = tp2Hit ? recommendedTp2Atr : recommendedTp1Atr;
+            const grossGainPct = ((targetAtr * atr) / Math.max(1e-9, effEntry)) * 100;
+            winReturnSumPct += Math.max(0, grossGainPct - roundTripCostPct);
         }
         else if (firstHit === 'SL') {
             slHitCount += 1;
             if (idx >= oosStartIdx)
                 oosSlHits += 1;
+            const grossLossPct = ((recommendedSlAtr * atr) / Math.max(1e-9, effEntry)) * 100;
+            lossReturnAbsSumPct += grossLossPct + roundTripCostPct;
         }
         else if (firstHit === 'AMBIGUOUS') {
             ambiguousCount += 1;
@@ -600,6 +638,11 @@ function simulateMatchedTradesForDirection(params) {
     const validTrades = tp1HitCount + slHitCount;
     const oosValidTrades = oosTp1Hits + oosSlHits;
     const insufficient = insufficientGlobal || validTrades < Math.min(4, minimumSampleSize);
+    const avgProfitPct = !insufficient && tp1HitCount > 0 ? Number((winReturnSumPct / tp1HitCount).toFixed(2)) : null;
+    const avgLossPct = !insufficient && slHitCount > 0 ? Number((-lossReturnAbsSumPct / slHitCount).toFixed(2)) : null;
+    const expectancyPct = !insufficient && validTrades > 0
+        ? Number(((winReturnSumPct - lossReturnAbsSumPct) / validTrades).toFixed(2))
+        : null;
     return {
         stats: {
             direction,
@@ -612,6 +655,9 @@ function simulateMatchedTradesForDirection(params) {
             tp1HitRatePct: !insufficient && validTrades > 0 ? Number(((tp1HitCount / validTrades) * 100).toFixed(1)) : null,
             tp2HitRatePct: !insufficient && validTrades > 0 ? Number(((tp2HitCount / validTrades) * 100).toFixed(1)) : null,
             slHitRatePct: !insufficient && validTrades > 0 ? Number(((slHitCount / validTrades) * 100).toFixed(1)) : null,
+            avgProfitPct,
+            avgLossPct,
+            expectancyPct,
             medianMfeAtr: Number(quantile(mfeArr, 0.5).toFixed(2)),
             medianMaeAtr: Number(quantile(maeArr, 0.5).toFixed(2)),
             medianMfePct: Number(quantile(mfePctList, 0.5).toFixed(2)),
@@ -697,6 +743,9 @@ export function findSimilarHistoricalSetups(params) {
         tp1HitRatePct: null,
         tp2HitRatePct: null,
         slHitRatePct: null,
+        avgProfitPct: null,
+        avgLossPct: null,
+        expectancyPct: null,
         medianMfeAtr: 0,
         medianMaeAtr: 0,
         medianMfePct: 0,
@@ -728,6 +777,7 @@ export function findSimilarHistoricalSetups(params) {
             averageSimilarityScore: null,
             detectedCurrentRegime: currentFp?.setupRegime ?? 'RANGE',
             detectedCurrentBos: currentFp?.bosSignal ?? 'NONE',
+            detectedCurrentSweep: currentFp?.liquiditySweep ?? 'NONE',
             currentPatternTag: currentFp?.patternTag ?? 'Unavailable',
             lookbackDaysScanned,
             strategyVersion,
@@ -865,6 +915,7 @@ export function findSimilarHistoricalSetups(params) {
         averageSimilarityScore: rawMatched.length > 0 ? Number((simSum / rawMatched.length).toFixed(1)) : null,
         detectedCurrentRegime: currentFp.setupRegime ?? 'RANGE',
         detectedCurrentBos: currentFp.bosSignal ?? 'NONE',
+        detectedCurrentSweep: currentFp.liquiditySweep ?? 'NONE',
         currentPatternTag: currentFp.patternTag ?? 'Range Equilibrium',
         lookbackDaysScanned,
         strategyVersion,

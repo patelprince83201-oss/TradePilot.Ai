@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { DatabaseSync } from 'node:sqlite';
-import { config, isWebsiteOtpPreviewEnabled, normalizeOwnerPhone } from './config.js';
+import { config, normalizeOwnerPhone } from './config.js';
 export const db = new DatabaseSync(config.dbPath);
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
@@ -415,7 +415,152 @@ export function initDatabase() {
       created_at TEXT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS notification_preferences (
+      user_id TEXT PRIMARY KEY,
+      email_enabled INTEGER NOT NULL DEFAULT 1,
+      push_enabled INTEGER NOT NULL DEFAULT 1,
+      in_app_enabled INTEGER NOT NULL DEFAULT 1,
+      sound_enabled INTEGER NOT NULL DEFAULT 1,
+      sms_enabled INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user
+      ON push_subscriptions (user_id);
+
+    CREATE TABLE IF NOT EXISTS user_notifications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      alert_event_id TEXT UNIQUE,
+      symbol TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      condition_label TEXT,
+      target_price REAL,
+      triggered_price REAL,
+      currency TEXT,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      read_at TEXT,
+      channels_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (alert_event_id) REFERENCES alert_events(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_user_notifications_user_created
+      ON user_notifications (user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS notification_delivery_log (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      alert_event_id TEXT NOT NULL,
+      channel TEXT NOT NULL CHECK(channel IN ('in_app', 'email', 'push', 'telegram')),
+      status TEXT NOT NULL CHECK(status IN ('sent', 'skipped', 'rate_limited', 'failed')),
+      detail TEXT,
+      created_at TEXT NOT NULL,
+      UNIQUE(alert_event_id, channel),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_notification_delivery_email_rate
+      ON notification_delivery_log (channel, status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS app_kv_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS consumed_firebase_tokens (
+      token_hash TEXT PRIMARY KEY,
+      firebase_uid TEXT NOT NULL,
+      phone_number TEXT NOT NULL,
+      auth_time INTEGER NOT NULL,
+      consumed_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_consumed_firebase_uid_time
+      ON consumed_firebase_tokens (firebase_uid, auth_time);
   `);
+    try {
+        db.exec('ALTER TABLE alerts ADD COLUMN reference_price REAL;');
+    }
+    catch {
+        // Column already exists
+    }
+    try {
+        db.exec(`
+      DELETE FROM alerts
+      WHERE status = 'active'
+        AND id NOT IN (
+          SELECT id FROM (
+            SELECT id,
+                   ROW_NUMBER() OVER (
+                     PARTITION BY user_id, symbol
+                     ORDER BY created_at DESC, rowid DESC
+                   ) AS rn
+            FROM alerts
+            WHERE status = 'active'
+          )
+          WHERE rn = 1
+        );
+    `);
+        db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_single_active_per_symbol ON alerts(user_id, symbol) WHERE status = 'active';");
+    }
+    catch {
+        // Ignore if already migrated
+    }
+    try {
+        const logTableSql = db
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notification_delivery_log'")
+            .get();
+        if (logTableSql?.sql && !logTableSql.sql.includes("'telegram'")) {
+            db.exec('BEGIN IMMEDIATE');
+            try {
+                db.exec(`
+          CREATE TABLE notification_delivery_log_migrated (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            alert_event_id TEXT NOT NULL,
+            channel TEXT NOT NULL CHECK(channel IN ('in_app', 'email', 'push', 'telegram')),
+            status TEXT NOT NULL CHECK(status IN ('sent', 'skipped', 'rate_limited', 'failed')),
+            detail TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(alert_event_id, channel),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+          );
+          INSERT INTO notification_delivery_log_migrated
+            SELECT id, user_id, alert_event_id, channel, status, detail, created_at
+            FROM notification_delivery_log;
+          DROP TABLE notification_delivery_log;
+          ALTER TABLE notification_delivery_log_migrated RENAME TO notification_delivery_log;
+          CREATE INDEX IF NOT EXISTS idx_notification_delivery_email_rate
+            ON notification_delivery_log (channel, status, created_at DESC);
+        `);
+                db.exec('COMMIT');
+            }
+            catch {
+                db.exec('ROLLBACK');
+            }
+        }
+    }
+    catch {
+        // Migration check skipped if unavailable
+    }
     // Safe forward migration if chart_layouts existed without drawings_json / indicators_json
     try {
         db.exec("ALTER TABLE chart_layouts ADD COLUMN drawings_json TEXT NOT NULL DEFAULT '[]';");
@@ -636,31 +781,16 @@ export function bootstrapOwnerAdmin(opts) {
     if (emailList.length === 0 && phoneList.length === 0)
         return;
     const now = new Date().toISOString();
-    const canPromotePreview = isWebsiteOtpPreviewEnabled();
     const findEmailStmt = db.prepare('SELECT id, role, email_verified, authentication_methods FROM users WHERE LOWER(email) = LOWER(?) OR LOWER(canonical_email) = LOWER(?)');
     const promoteEmailStmt = db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ? AND role != 'admin'");
     const findPhoneStmt = db.prepare('SELECT id, role, mobile_verified, authentication_methods FROM users WHERE mobile = ? OR canonical_mobile = ?');
     const promotePhoneStmt = db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ? AND role != 'admin'");
     const revokeStaleStmt = db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL');
-    const isPreviewAuthenticated = (methodsRaw) => {
-        if (!canPromotePreview || !methodsRaw)
-            return false;
-        try {
-            const parsed = JSON.parse(methodsRaw);
-            return (Array.isArray(parsed) &&
-                (parsed.includes('website_otp_preview') ||
-                    parsed.includes('in_app_otp') ||
-                    parsed.includes('demo_otp')));
-        }
-        catch {
-            return false;
-        }
-    };
     const matchedOwnerAccountIds = new Set();
     // Promote existing verified owner phone accounts (never merging separate accounts or creating duplicates)
     for (const targetPhone of phoneList) {
         const existingPhone = findPhoneStmt.get(targetPhone, targetPhone);
-        if (existingPhone && (existingPhone.mobile_verified === 1 || isPreviewAuthenticated(existingPhone.authentication_methods))) {
+        if (existingPhone && existingPhone.mobile_verified === 1) {
             matchedOwnerAccountIds.add(existingPhone.id);
             if (existingPhone.role !== 'admin') {
                 promotePhoneStmt.run(now, existingPhone.id);
@@ -672,7 +802,7 @@ export function bootstrapOwnerAdmin(opts) {
         const canonical = canonicalizeAdminEmail(targetEmail);
         const existing = findEmailStmt.get(targetEmail, canonical);
         if (existing) {
-            if (existing.email_verified === 1 || isPreviewAuthenticated(existing.authentication_methods)) {
+            if (existing.email_verified === 1) {
                 matchedOwnerAccountIds.add(existing.id);
                 if (existing.role !== 'admin') {
                     promoteEmailStmt.run(now, existing.id);

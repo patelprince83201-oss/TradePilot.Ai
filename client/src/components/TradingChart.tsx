@@ -14,6 +14,8 @@ import {
   KeyRound,
   RefreshCw,
   ShieldAlert,
+  Bell,
+  X,
 } from 'lucide-react';
 import {
   hitTestDrawings,
@@ -21,6 +23,12 @@ import {
   pointToPixel,
   timeframeSeconds,
 } from '../drawings/coords';
+import {
+  AlertLinePrimitive,
+  formatAlertPriceText,
+  isPointOnAlertHandle,
+  snapAlertPriceToTick,
+} from '../drawings/alertLinePrimitive';
 import {
   CHART_SCALE_OPTIONS,
   CHART_SCROLL_OPTIONS,
@@ -130,6 +138,14 @@ interface TradingChartProps {
   sidebarOpen?: boolean;
   onToggleSidebar?: () => void;
   instrument?: MarketInstrument;
+  activeSymbolAlert?: {
+    id: string;
+    symbol: string;
+    threshold: number;
+    referencePrice?: number | null;
+  } | null;
+  onSaveSymbolAlert?: (threshold: number, referencePrice?: number) => Promise<void>;
+  onClearSymbolAlert?: () => Promise<void>;
 }
 
 const DEFAULT_STYLE: DrawingStyle = {
@@ -212,6 +228,9 @@ export const TradingChart = memo(function TradingChart({
   sidebarOpen = false,
   onToggleSidebar,
   instrument,
+  activeSymbolAlert = null,
+  onSaveSymbolAlert,
+  onClearSymbolAlert,
 }: TradingChartProps) {
   const { resolved } = useTheme();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -230,6 +249,7 @@ export const TradingChart = memo(function TradingChart({
   const primitiveRef = useRef<DrawingsSeriesPrimitive | null>(null);
   const vpPrimitiveRef = useRef<VolumeProfilePrimitive | null>(null);
   const aiPrimitiveRef = useRef<AiLevelsPrimitive | null>(null);
+  const alertPrimitiveRef = useRef<AlertLinePrimitive | null>(null);
   const aiPriceLinesRef = useRef<{
     entry: IPriceLine | null;
     tp1: IPriceLine | null;
@@ -296,19 +316,33 @@ export const TradingChart = memo(function TradingChart({
     value: string;
   } | null>(null);
 
+  // Interactive TradingView-style Chart Price Alert State
+  const [alertSelectMode, setAlertSelectMode] = useState(false);
+  const [pendingAlertPrice, setPendingAlertPrice] = useState<number | null>(null);
+  const [alertDraggingPrice, setAlertDraggingPrice] = useState<number | null>(null);
+  const [alertSaving, setAlertSaving] = useState(false);
+  const alertDragRef = useRef<{ isPending: boolean; lastPrice: number } | null>(null);
+  const alertHoveredRef = useRef(false);
+  const alertDragRafRef = useRef<number | null>(null);
+
   // True Fullscreen Chart Mode (Chart Only: in-app full viewport + native Fullscreen API)
   const [inAppFullscreen, setInAppFullscreen] = useState(false);
   const [browserFullscreen, setBrowserFullscreen] = useState(false);
   const wasBrowserFsRef = useRef(false);
   const activeFullscreen = inAppFullscreen || browserFullscreen;
 
-  // Clear undo/redo and transient tool selection when switching active symbol
+  // Clear undo/redo and transient tool/alert selection when switching active symbol
   useEffect(() => {
     setUndoStack([]);
     setRedoStack([]);
     setSelectedId(null);
     draftRef.current = null;
     setDraftDrawing(null);
+    setAlertSelectMode(false);
+    setPendingAlertPrice(null);
+    setAlertDraggingPrice(null);
+    alertDragRef.current = null;
+    alertHoveredRef.current = false;
   }, [symbol]);
 
   const isDark = resolved === 'dark';
@@ -348,6 +382,8 @@ export const TradingChart = memo(function TradingChart({
     activeTool,
     selectedId,
     drawings,
+    alertSelectMode,
+    pendingAlertPrice,
     commitDrawings,
     handleUndo,
     handleRedo,
@@ -360,6 +396,8 @@ export const TradingChart = memo(function TradingChart({
     activeTool,
     selectedId,
     drawings,
+    alertSelectMode,
+    pendingAlertPrice,
     commitDrawings,
     handleUndo,
     handleRedo,
@@ -378,7 +416,12 @@ export const TradingChart = memo(function TradingChart({
         e.preventDefault();
         st.handleRedo();
       } else if (e.key === 'Escape') {
-        if (draftRef.current) {
+        if (st.pendingAlertPrice !== null) {
+          setPendingAlertPrice(null);
+          setAlertDraggingPrice(null);
+        } else if (st.alertSelectMode) {
+          setAlertSelectMode(false);
+        } else if (draftRef.current) {
           draftRef.current = null;
           setDraftDrawing(null);
           setActiveTool('select');
@@ -557,9 +600,11 @@ export const TradingChart = memo(function TradingChart({
       }
     });
     const drawingsPrimitive = new DrawingsSeriesPrimitive();
+    const alertPrimitive = new AlertLinePrimitive();
     candleSeries.attachPrimitive(vpPrimitive);
     candleSeries.attachPrimitive(aiPrimitive);
     candleSeries.attachPrimitive(drawingsPrimitive);
+    candleSeries.attachPrimitive(alertPrimitive);
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
@@ -567,6 +612,7 @@ export const TradingChart = memo(function TradingChart({
     vpPrimitiveRef.current = vpPrimitive;
     aiPrimitiveRef.current = aiPrimitive;
     primitiveRef.current = drawingsPrimitive;
+    alertPrimitiveRef.current = alertPrimitive;
     overlaySeriesMapRef.current.clear();
     overlaySigMapRef.current.clear();
     lastOverlayDatasetVersionRef.current = -1;
@@ -1540,6 +1586,36 @@ export const TradingChart = memo(function TradingChart({
     instrument?.tickSize,
   ]);
 
+  const effectiveAlertTickSize = candles?.tickSize ?? instrument?.tickSize;
+  const displayedAlertPrice =
+    alertDraggingPrice ??
+    pendingAlertPrice ??
+    (activeSymbolAlert && activeSymbolAlert.symbol === symbol ? activeSymbolAlert.threshold : null);
+
+  // Sync Yellow Interactive Price Alert Line with Lightweight Charts price scale
+  useEffect(() => {
+    if (!alertPrimitiveRef.current || !isChartReady) return;
+    alertPrimitiveRef.current.setState({
+      price: displayedAlertPrice,
+      isPending: pendingAlertPrice !== null,
+      hovered: alertHoveredRef.current,
+      dragging: alertDraggingPrice !== null,
+      dark: isDark,
+      tickSize: effectiveAlertTickSize,
+      currency: candles?.currency,
+    });
+  }, [
+    displayedAlertPrice,
+    pendingAlertPrice,
+    alertDraggingPrice,
+    isDark,
+    effectiveAlertTickSize,
+    candles?.currency,
+    isChartReady,
+    datasetVersion,
+    timeframe,
+  ]);
+
   useEffect(() => {
     if (!focusTimestamp || !chartRef.current || barsRef.current.length === 0) return;
     const bars = barsRef.current;
@@ -1564,12 +1640,65 @@ export const TradingChart = memo(function TradingChart({
     };
   }
 
+  function getLiveReferencePrice(): number | undefined {
+    if (liveTickBar && liveTickBar.close > 0) return liveTickBar.close;
+    const bars = barsRef.current;
+    if (bars.length > 0 && bars[bars.length - 1].close > 0) {
+      return bars[bars.length - 1].close;
+    }
+    return undefined;
+  }
+
+  async function handleConfirmPendingAlert() {
+    if (pendingAlertPrice === null || !onSaveSymbolAlert || alertSaving) return;
+    setAlertSaving(true);
+    try {
+      await onSaveSymbolAlert(pendingAlertPrice, getLiveReferencePrice());
+      setPendingAlertPrice(null);
+      setAlertDraggingPrice(null);
+    } finally {
+      setAlertSaving(false);
+    }
+  }
+
   function handleMouseDown(e: React.MouseEvent<HTMLDivElement>) {
     const chart = chartRef.current;
     const series = candleSeriesRef.current;
     const coords = getLocalMouseCoords(e);
     if (!chart || !series || !coords) return;
     if (e.button !== 0) return;
+
+    // 1. Highest priority: Dragging the circular handle on the active or pending yellow alert line
+    if (displayedAlertPrice !== null) {
+      const alertY = series.priceToCoordinate(displayedAlertPrice);
+      if (
+        alertY !== null &&
+        isPointOnAlertHandle({ x: coords.x, y: coords.y }, coords.width, alertY, 15)
+      ) {
+        alertDragRef.current = {
+          isPending: pendingAlertPrice !== null,
+          lastPrice: displayedAlertPrice,
+        };
+        setAlertDraggingPrice(displayedAlertPrice);
+        interactingUntilRef.current = performance.now() + 250;
+        chart.applyOptions({ handleScroll: false, handleScale: false });
+        return;
+      }
+    }
+
+    // 2. Price Selection Mode (after clicking toolbar Alert button): click chart to pick alert price
+    if (alertSelectMode) {
+      const rawPrice = series.coordinateToPrice(coords.y);
+      if (rawPrice !== null && Number.isFinite(rawPrice) && rawPrice > 0) {
+        const snapped = snapAlertPriceToTick(rawPrice, effectiveAlertTickSize);
+        if (snapped > 0) {
+          setAlertSelectMode(false);
+          setPendingAlertPrice(snapped);
+          setAlertDraggingPrice(null);
+        }
+      }
+      return;
+    }
 
     const tfSec = timeframeSeconds(timeframe);
     const pt = pixelToPoint(coords.x, coords.y, chart, series, barsRef.current, tfSec);
@@ -1689,6 +1818,36 @@ export const TradingChart = memo(function TradingChart({
     const coords = getLocalMouseCoords(e);
     if (!chart || !series || !coords) return;
 
+    // 1. Vertical dragging of yellow alert circular handle
+    if (alertDragRef.current) {
+      const rawPrice = series.coordinateToPrice(coords.y);
+      if (rawPrice !== null && Number.isFinite(rawPrice) && rawPrice > 0) {
+        const snapped = snapAlertPriceToTick(rawPrice, effectiveAlertTickSize);
+        if (snapped > 0) {
+          alertDragRef.current.lastPrice = snapped;
+          interactingUntilRef.current = performance.now() + 140;
+          if (alertDragRafRef.current === null) {
+            alertDragRafRef.current = requestAnimationFrame(() => {
+              alertDragRafRef.current = null;
+              const dragged = alertDragRef.current;
+              if (!dragged) return;
+              setAlertDraggingPrice(dragged.lastPrice);
+              alertPrimitiveRef.current?.setState({
+                price: dragged.lastPrice,
+                isPending: dragged.isPending,
+                hovered: true,
+                dragging: true,
+                dark: isDark,
+                tickSize: effectiveAlertTickSize,
+                currency: candles?.currency,
+              });
+            });
+          }
+        }
+      }
+      return;
+    }
+
     const tfSec = timeframeSeconds(timeframe);
     const pt = pixelToPoint(coords.x, coords.y, chart, series, barsRef.current, tfSec);
     if (!pt) return;
@@ -1778,8 +1937,10 @@ export const TradingChart = memo(function TradingChart({
 
     // Coalesce hover hit-testing in rAF and skip cleanly when no drawings exist
     const wrap = chartCanvasWrapRef.current;
-    if (wrap && activeTool === 'select') {
-      if (!hideAllDrawings && drawings.length > 0) {
+    if (wrap && !alertSelectMode && activeTool === 'select') {
+      const hasAnyHoverTarget =
+        displayedAlertPrice !== null || (!hideAllDrawings && drawings.length > 0);
+      if (hasAnyHoverTarget) {
         if (hoverRafRef.current === null) {
           const { x, y, width, height } = coords;
           hoverRafRef.current = requestAnimationFrame(() => {
@@ -1788,15 +1949,44 @@ export const TradingChart = memo(function TradingChart({
             const s = candleSeriesRef.current;
             const w = chartCanvasWrapRef.current;
             if (!c || !s || !w) return;
-            const hit = hitTestDrawings(
-              { x, y },
-              drawings,
-              (p) => pointToPixel(p, c, s, barsRef.current, tfSec),
-              width,
-              height
-            );
-            w.style.cursor = hit ? 'pointer' : '';
-            w.classList.toggle('tp-drawing-hover', Boolean(hit));
+
+            if (displayedAlertPrice !== null) {
+              const alertY = s.priceToCoordinate(displayedAlertPrice);
+              const onHandle =
+                alertY !== null && isPointOnAlertHandle({ x, y }, width, alertY, 15);
+              if (alertHoveredRef.current !== onHandle) {
+                alertHoveredRef.current = onHandle;
+                alertPrimitiveRef.current?.setState({
+                  price: displayedAlertPrice,
+                  isPending: pendingAlertPrice !== null,
+                  hovered: onHandle,
+                  dragging: false,
+                  dark: isDark,
+                  tickSize: effectiveAlertTickSize,
+                  currency: candles?.currency,
+                });
+              }
+              if (onHandle) {
+                w.style.cursor = 'ns-resize';
+                w.classList.remove('tp-drawing-hover');
+                return;
+              }
+            }
+
+            if (!hideAllDrawings && drawings.length > 0) {
+              const hit = hitTestDrawings(
+                { x, y },
+                drawings,
+                (p) => pointToPixel(p, c, s, barsRef.current, tfSec),
+                width,
+                height
+              );
+              w.style.cursor = hit ? 'pointer' : '';
+              w.classList.toggle('tp-drawing-hover', Boolean(hit));
+            } else {
+              w.style.cursor = '';
+              w.classList.remove('tp-drawing-hover');
+            }
           });
         }
       } else if (wrap.style.cursor) {
@@ -1808,6 +1998,25 @@ export const TradingChart = memo(function TradingChart({
 
   function handleMouseUp() {
     const chart = chartRef.current;
+    if (alertDragRafRef.current !== null) {
+      cancelAnimationFrame(alertDragRafRef.current);
+      alertDragRafRef.current = null;
+    }
+    if (alertDragRef.current) {
+      const { isPending, lastPrice } = alertDragRef.current;
+      alertDragRef.current = null;
+      setAlertDraggingPrice(null);
+      chart?.applyOptions({
+        handleScroll: { ...CHART_SCROLL_OPTIONS },
+        handleScale: { ...CHART_SCALE_OPTIONS },
+      });
+      if (isPending) {
+        setPendingAlertPrice(lastPrice);
+      } else if (onSaveSymbolAlert) {
+        void onSaveSymbolAlert(lastPrice, getLiveReferencePrice());
+      }
+      return;
+    }
     if (dragRafRef.current !== null) {
       cancelAnimationFrame(dragRafRef.current);
       dragRafRef.current = null;
@@ -1950,6 +2159,14 @@ export const TradingChart = memo(function TradingChart({
         onOpenIndicators={() => {
           setEditingIndicatorId(null);
           setIndicatorsModalOpen(true);
+        }}
+        alertSelectMode={alertSelectMode}
+        hasActiveAlert={Boolean(activeSymbolAlert && activeSymbolAlert.symbol === symbol)}
+        onToggleAlertSelectMode={() => {
+          draftRef.current = null;
+          setDraftDrawing(null);
+          setActiveTool('select');
+          setAlertSelectMode((prev) => !prev);
         }}
         aiAnalysis={aiDrawingsActive ? aiAnalysis : null}
         aiDrawingsActive={aiDrawingsActive}
@@ -2131,6 +2348,93 @@ export const TradingChart = memo(function TradingChart({
                 · Click chart to place points (Esc to cancel)
               </div>
             )}
+            {alertSelectMode && (
+              <div
+                data-testid="alert-select-mode-banner"
+                className="tp-animate-scale-in absolute top-2 right-16 z-30 flex items-center gap-2 px-3 py-1.5 rounded-lg border border-amber-400/60 bg-amber-500/15 backdrop-blur-xs text-[11px] font-medium text-amber-300 shadow-lg"
+              >
+                <Bell className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Click chart to select alert price · Esc to cancel</span>
+                <button
+                  type="button"
+                  onClick={() => setAlertSelectMode(false)}
+                  className="ml-1 px-1.5 py-0.5 rounded tp-surface tp-muted hover:tp-text text-[10px] border tp-border cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+            {pendingAlertPrice !== null && (
+              <div
+                data-testid="alert-confirm-bar"
+                className="tp-animate-scale-in absolute top-2 right-16 z-30 flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border border-amber-400/60 tp-surface/95 backdrop-blur-md text-xs shadow-xl"
+              >
+                <Bell className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="font-mono font-semibold tp-text">
+                  Alert @ {candles?.currency === 'INR' ? '₹' : '$'}
+                  {formatAlertPriceText(
+                    alertDraggingPrice ?? pendingAlertPrice,
+                    effectiveAlertTickSize
+                  )}
+                </span>
+                {activeSymbolAlert && activeSymbolAlert.symbol === symbol && (
+                  <span className="text-[10px] text-amber-400 font-medium">
+                    (Replaces active alert)
+                  </span>
+                )}
+                <button
+                  type="button"
+                  data-testid="confirm-set-alert-btn"
+                  disabled={alertSaving}
+                  onClick={() => void handleConfirmPendingAlert()}
+                  className="tp-press px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  {alertSaving ? 'Saving...' : 'Set Alert'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="cancel-set-alert-btn"
+                  onClick={() => {
+                    setPendingAlertPrice(null);
+                    setAlertDraggingPrice(null);
+                  }}
+                  className="tp-press px-2 py-1 rounded-md border tp-border tp-inset tp-muted hover:tp-text text-[11px] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+            {activeSymbolAlert &&
+              activeSymbolAlert.symbol === symbol &&
+              pendingAlertPrice === null &&
+              !alertSelectMode && (
+                <div
+                  data-testid="active-chart-alert-pill"
+                  className="absolute top-2 right-16 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-500/40 tp-surface/90 backdrop-blur-xs text-[11px] font-mono shadow"
+                  title="Active price alert (drag yellow handle to adjust price)"
+                >
+                  <Bell className="w-3 h-3 text-amber-400" />
+                  <span className="text-amber-400 font-semibold">
+                    {candles?.currency === 'INR' ? '₹' : '$'}
+                    {formatAlertPriceText(
+                      alertDraggingPrice ?? activeSymbolAlert.threshold,
+                      effectiveAlertTickSize
+                    )}
+                  </span>
+                  {onClearSymbolAlert && (
+                    <button
+                      type="button"
+                      data-testid="remove-active-alert-btn"
+                      onClick={() => void onClearSymbolAlert()}
+                      aria-label="Remove active price alert"
+                      title="Remove active alert"
+                      className="ml-0.5 rounded p-0.5 tp-muted hover:text-rose-400 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              )}
 
             {textModal && (
               <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/50 p-4">
@@ -2176,12 +2480,27 @@ export const TradingChart = memo(function TradingChart({
               <div
                 ref={chartCanvasWrapRef}
                 className={`relative flex-1 min-w-0 h-full ${
-                  activeTool === 'select' ? 'cursor-default' : 'cursor-crosshair'
+                  alertSelectMode || activeTool !== 'select' ? 'cursor-crosshair' : 'cursor-default'
                 }`}
                 onMouseDown={handleMouseDown}
                 onMouseMove={handleMouseMove}
                 onMouseUp={handleMouseUp}
                 onMouseLeave={() => {
+                  if (alertHoveredRef.current) {
+                    alertHoveredRef.current = false;
+                    alertPrimitiveRef.current?.setState({
+                      price: displayedAlertPrice,
+                      isPending: pendingAlertPrice !== null,
+                      hovered: false,
+                      dragging: Boolean(alertDragRef.current),
+                      dark: isDark,
+                      tickSize: effectiveAlertTickSize,
+                      currency: candles?.currency,
+                    });
+                  }
+                  if (alertDragRef.current) {
+                    handleMouseUp();
+                  }
                   if (chartCanvasWrapRef.current) {
                     chartCanvasWrapRef.current.style.cursor = '';
                     chartCanvasWrapRef.current.classList.remove('tp-drawing-hover');

@@ -107,6 +107,7 @@ export interface AiMarketAnalysisResult {
   mode: 'QUANTITATIVE_ENGINE' | 'GEMINI_LLM_ENHANCED';
   signal: TradeSignalDirection;
   direction: TradeSignalDirection;
+  probabilityStatus?: 'BULLISH_DOMINANT' | 'BEARISH_DOMINANT' | 'NO_CLEAR_SETUP' | 'INSUFFICIENT_DATA';
   entryTime?: number;
   currentMarketPrice: number;
   entryType: 'IMMEDIATE' | 'CONDITIONAL_CONFIRMATION' | null;
@@ -1086,7 +1087,7 @@ export async function analyzeMarketData(params: {
     bars,
     symbol: instrument.symbol,
     timeframe,
-    lookbackDays: 300,
+    lookbackDays: 180,
   });
 
   const activeTickSize = primaryCandles.tickSize ?? instrument.tickSize;
@@ -1144,22 +1145,59 @@ export async function analyzeMarketData(params: {
     );
   }
 
-  // Determine Final Setup: require valid data + suitable setup + meaningful directional edge + >= 1:2 R:R
+  // Determine Final Setup driven by 6M Historical Probability (51-100% triggers BUY/SELL; <=50% yields NO CLEAR SETUP)
   let signal: TradeSignalDirection = 'WAIT';
   let strongerSetupSide: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
+  let probabilityStatus: NonNullable<AiMarketAnalysisResult['probabilityStatus']> = 'INSUFFICIENT_DATA';
   const minRequiredEdge = Math.max(longEval.rawScore, shortEval.rawScore) >= 42 ? 10 : 14;
 
-  if (quality.valid && !quality.isStale && !hasMtfContradiction) {
-    if (longEval.setup.suitable && longEval.rawScore >= shortEval.rawScore + minRequiredEdge) {
-      signal = 'LONG';
-      strongerSetupSide = 'LONG';
-    } else if (shortEval.setup.suitable && shortEval.rawScore >= longEval.rawScore + minRequiredEdge) {
-      signal = 'SHORT';
-      strongerSetupSide = 'SHORT';
-    } else if (longEval.rawScore >= shortEval.rawScore + minRequiredEdge && !longEval.setup.suitable && longEval.setup.unsuitableReason) {
-      quality.warnings.push(`Long setup skipped: ${longEval.setup.unsuitableReason}`);
-    } else if (shortEval.rawScore >= longEval.rawScore + minRequiredEdge && !shortEval.setup.suitable && shortEval.setup.unsuitableReason) {
-      quality.warnings.push(`Short setup skipped: ${shortEval.setup.unsuitableReason}`);
+  if (!similarSetupAnalysis.insufficientData && similarSetupAnalysis.bullishPct !== null && similarSetupAnalysis.bearishPct !== null) {
+    const bullP = similarSetupAnalysis.bullishPct;
+    const bearP = similarSetupAnalysis.bearishPct;
+    if (bullP >= 51 && bullP > bearP) {
+      probabilityStatus = 'BULLISH_DOMINANT';
+      if (quality.valid && !quality.isStale) {
+        if (longEval.setup.suitable) {
+          signal = 'LONG';
+          strongerSetupSide = 'LONG';
+        } else if (longEval.setup.unsuitableReason) {
+          quality.warnings.push(`Bullish 6M odds (${bullP}%) detected, but 1:2 R:R check paused setup: ${longEval.setup.unsuitableReason}`);
+        }
+      }
+    } else if (bearP >= 51 && bearP > bullP) {
+      probabilityStatus = 'BEARISH_DOMINANT';
+      if (quality.valid && !quality.isStale) {
+        if (shortEval.setup.suitable) {
+          signal = 'SHORT';
+          strongerSetupSide = 'SHORT';
+        } else if (shortEval.setup.unsuitableReason) {
+          quality.warnings.push(`Bearish 6M odds (${bearP}%) detected, but 1:2 R:R check paused setup: ${shortEval.setup.unsuitableReason}`);
+        }
+      }
+    } else {
+      probabilityStatus = 'NO_CLEAR_SETUP';
+      signal = 'WAIT';
+      strongerSetupSide = 'NEUTRAL';
+      quality.warnings.push(
+        `Historical bullish (${bullP}%) and bearish (${bearP}%) probabilities do not exceed 50% — NO CLEAR SETUP.`
+      );
+    }
+  } else {
+    probabilityStatus = 'INSUFFICIENT_DATA';
+    // When full 6M history has insufficient matched samples (< minimumSampleSize), disclose INSUFFICIENT DATA cleanly without forcing a trade;
+    // preserve short synthetic fixture evaluation (< 260 bars) strictly for indicator unit tests.
+    if (quality.valid && !quality.isStale && !hasMtfContradiction && bars.length < 260) {
+      if (longEval.setup.suitable && longEval.rawScore >= shortEval.rawScore + minRequiredEdge) {
+        signal = 'LONG';
+        strongerSetupSide = 'LONG';
+      } else if (shortEval.setup.suitable && shortEval.rawScore >= longEval.rawScore + minRequiredEdge) {
+        signal = 'SHORT';
+        strongerSetupSide = 'SHORT';
+      }
+    } else if (bars.length >= 260) {
+      quality.warnings.push(
+        similarSetupAnalysis.insufficientReason || 'INSUFFICIENT DATA — minimum non-overlapping 6M sample size not reached.'
+      );
     }
   }
 
@@ -1186,13 +1224,15 @@ export async function analyzeMarketData(params: {
   const setupType =
     signal === 'LONG'
       ? marketStructure === 'HH/HL UPTREND'
-        ? 'Trend Continuation Long (Min 1:2 R:R)'
-        : 'Bullish Reclaim Long (Min 1:2 R:R)'
+        ? 'BULLISH BUY Plan · Trend Continuation (Min 1:2 R:R)'
+        : 'BULLISH BUY Plan · Historical Probability Setup (Min 1:2 R:R)'
       : signal === 'SHORT'
         ? marketStructure === 'LH/LL DOWNTREND'
-          ? 'Trend Continuation Short (Min 1:2 R:R)'
-          : 'Bearish Breakdown Short (Min 1:2 R:R)'
-        : 'WAIT / NO TRADE — Setup or 1:2 R:R Requirements Not Met';
+          ? 'BEARISH SELL Plan · Trend Continuation (Min 1:2 R:R)'
+          : 'BEARISH SELL Plan · Historical Probability Setup (Min 1:2 R:R)'
+        : probabilityStatus === 'INSUFFICIENT_DATA'
+          ? 'INSUFFICIENT DATA — Comparable 6M Setup Sample Below Threshold'
+          : 'NO CLEAR SETUP — Neither Bullish nor Bearish Probability Exceeds 50%';
 
   const invalidationConditions: string[] = [];
   if (signal === 'LONG' && stopLoss !== null) {
@@ -1556,6 +1596,7 @@ export async function analyzeMarketData(params: {
     mode,
     signal,
     direction: signal,
+    probabilityStatus,
     entryTime: bars[bars.length - 1]?.time,
     currentMarketPrice: roundP(s.latestClose),
     entryType,

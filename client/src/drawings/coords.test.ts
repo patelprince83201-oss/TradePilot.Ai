@@ -11,6 +11,12 @@ import { validateAiTradeGeometry } from './aiLevelsValidation.ts';
 import { resolveNonOverlappingLabelPositions } from './aiLabelsLayout.ts';
 import { resolveAiBoxSpanX, formatLevelPrice } from './aiLevelsPrimitive.ts';
 import {
+  formatAlertPriceText,
+  getAlertHandleCenter,
+  isPointOnAlertHandle,
+  snapAlertPriceToTick,
+} from './alertLinePrimitive.ts';
+import {
   computeControlledZoomRange,
   computeInitialViewportRange,
   computeSmoothScrollRange,
@@ -434,5 +440,20 @@ describe('AI Trade Geometry & Risk/Reward Validation', () => {
       }
       assert.equal(formatLevelPrice(c.tp1, c.currency, c.tickSize), c.expectedTp1Prefix);
     }
+  });
+
+  it('computes alert handle geometry, hit-testing, and tick-snapped price formatting cleanly', () => {
+    const center = getAlertHandleCenter(1000, 240);
+    assert.equal(center.x, 956);
+    assert.equal(center.y, 240);
+
+    // Direct handle click hits; far click misses so normal candlestick drag still works
+    assert.equal(isPointOnAlertHandle({ x: 956, y: 245 }, 1000, 240, 14), true);
+    assert.equal(isPointOnAlertHandle({ x: 400, y: 240 }, 1000, 240, 14), false);
+
+    assert.equal(snapAlertPriceToTick(95123.37, 0.5), 95123.5);
+    assert.equal(snapAlertPriceToTick(1506.923, 0.05), 1506.9);
+    assert.equal(formatAlertPriceText(95123.5, 0.5), '95123.50');
+    assert.equal(formatAlertPriceText(0.004017, 1e-7), '0.0040170');
   });
 });

@@ -833,13 +833,12 @@ function makeDowntrendBars(count: number): OhlcvBar[] {
   const bars: OhlcvBar[] = [];
   let price = 42000;
   for (let i = 0; i < count; i++) {
-    // Realistic LH/LL downtrend waves (pullbacks every ~14 bars, then fresh leg down; final bars resume downward from pullback)
-    const phase = i % 16;
-    const step = phase < 6 ? 65 : -78;
+    // Steady LH/LL downtrend with brief 1-bar pullbacks matching upBars symmetry
+    const step = (i % 8 === 0 ? 75 : -105) + Math.sin(i * 0.35) * 35;
     const open = price;
     const close = Math.max(100, price + step);
-    const high = Math.max(open, close) + 45;
-    const low = Math.min(open, close) - 40;
+    const high = Math.max(open, close) + 60;
+    const low = Math.min(open, close) - 70;
     bars.push({
       time: start + i * 3600,
       open: Number(open.toFixed(2)),
@@ -1675,5 +1674,124 @@ describe('Historical Similar Setup Matching Engine', () => {
     );
     const outcomeMutatedFuture = evaluateSubsequentOutcome(mutatedFutureBars, k, 5.0, 24);
     assert.deepEqual(outcomeOriginal, outcomeMutatedFuture);
+  });
+
+  it('drives LONG/SHORT/INSUFFICIENT_DATA from 6M historical probability (>=51%) and computes cost-adjusted avgProfitPct/avgLossPct', async () => {
+    const eth = findInstrument('ETHUSDT')!;
+    const nowAligned = Math.floor(Date.now() / 1000 / 14400) * 14400;
+    const totalBars = 1150; // ~191 days of 4h bars (>6 months)
+    const bullBars: OhlcvBar[] = [];
+    let p = 1400;
+    for (let i = 0; i < totalBars; i++) {
+      const open = p;
+      const wave = i % 6 === 0 ? -7 : 5.5;
+      const close = Number(Math.max(200, open + wave).toFixed(2));
+      bullBars.push({
+        time: nowAligned - (totalBars - 1 - i) * 14400,
+        open: Number(open.toFixed(2)),
+        high: Number((Math.max(open, close) + 4.5).toFixed(2)),
+        low: Number((Math.min(open, close) - 4.5).toFixed(2)),
+        close,
+        volume: 1600 + (i % 8) * 150,
+      });
+      p = close;
+    }
+
+    const bullRes = await analyzeMarketData({
+      instrument: eth,
+      timeframe: '4h',
+      primaryCandles: {
+        symbol: 'ETHUSDT',
+        timeframe: '4h',
+        currency: 'USD',
+        tickSize: eth.tickSize,
+        bars: bullBars,
+        status: 'LIVE',
+        source: 'Test Feed',
+        licenseScope: 'PUBLIC_DEV_NON_COMMERCIAL',
+        attribution: 'Test',
+        supportedTimeframes: ['4h'],
+        marketSession: { isOpen: true, label: '24/7' },
+        lastUpdated: new Date().toISOString(),
+      },
+    });
+    assert.ok(!bullRes.similarSetupAnalysis.insufficientData);
+    assert.ok((bullRes.similarSetupAnalysis.bullishPct ?? 0) >= 51);
+    assert.equal(bullRes.probabilityStatus, 'BULLISH_DOMINANT');
+    assert.equal(bullRes.signal, 'LONG');
+    assert.ok(bullRes.longSetup.historicalStats || bullRes.similarSetupAnalysis.longLevelStats);
+    assert.ok(bullRes.similarSetupAnalysis.longLevelStats.avgProfitPct !== null);
+    assert.ok((bullRes.riskRewardRatio ?? 0) >= 2.0);
+
+    // Flat constant market with 300 bars produces 0 directional matches -> INSUFFICIENT_DATA & WAIT (no forced trade)
+    const flatBars: OhlcvBar[] = Array.from({ length: 300 }, (_, i) => ({
+      time: nowAligned - (299 - i) * 14400,
+      open: 1500,
+      high: 1500.1,
+      low: 1499.9,
+      close: 1500,
+      volume: 100,
+    }));
+    const insuffRes = await analyzeMarketData({
+      instrument: eth,
+      timeframe: '4h',
+      primaryCandles: {
+        symbol: 'ETHUSDT',
+        timeframe: '4h',
+        currency: 'USD',
+        tickSize: eth.tickSize,
+        bars: flatBars,
+        status: 'LIVE',
+        source: 'Test Feed',
+        licenseScope: 'PUBLIC_DEV_NON_COMMERCIAL',
+        attribution: 'Test',
+        supportedTimeframes: ['4h'],
+        marketSession: { isOpen: true, label: '24/7' },
+        lastUpdated: new Date().toISOString(),
+      },
+    });
+    assert.equal(insuffRes.probabilityStatus, 'INSUFFICIENT_DATA');
+    assert.equal(insuffRes.signal, 'WAIT');
+    assert.equal(insuffRes.entryPrice, null);
+
+    // Balanced oscillating regime where neither Bullish nor Bearish exceeds 50% -> NO_CLEAR_SETUP & WAIT (no forced trade)
+    const balancedBars: OhlcvBar[] = [];
+    let bp = 42000;
+    const now1h = Math.floor(Date.now() / 1000 / 3600) * 3600;
+    for (let i = 0; i < 240; i++) {
+      const phase = i % 16;
+      const step = phase < 6 ? 65 : -78;
+      const open = bp;
+      const close = Math.max(100, bp + step);
+      balancedBars.push({
+        time: now1h - (239 - i) * 3600,
+        open: Number(open.toFixed(2)),
+        high: Number((Math.max(open, close) + 45).toFixed(2)),
+        low: Number((Math.min(open, close) - 40).toFixed(2)),
+        close: Number(close.toFixed(2)),
+        volume: 1400 + (i % 5) * 200,
+      });
+      bp = close;
+    }
+    const balancedRes = await analyzeMarketData({
+      instrument: findInstrument('BTCUSDT')!,
+      timeframe: '1h',
+      primaryCandles: {
+        symbol: 'BTCUSDT',
+        timeframe: '1h',
+        currency: 'USD',
+        status: 'LIVE',
+        bars: balancedBars,
+        source: 'Test Feed',
+        licenseScope: 'PUBLIC_DEV_NON_COMMERCIAL',
+        attribution: 'Test',
+        supportedTimeframes: ['1h'],
+        marketSession: { isOpen: true, label: '24/7' },
+        lastUpdated: new Date().toISOString(),
+      },
+    });
+    assert.equal(balancedRes.probabilityStatus, 'NO_CLEAR_SETUP');
+    assert.equal(balancedRes.signal, 'WAIT');
+    assert.equal(balancedRes.entryPrice, null);
   });
 });

@@ -11,10 +11,14 @@ import rateLimit from 'express-rate-limit';
 import { initDatabase } from './db.js';
 import { attachUser } from './security.js';
 import { verifyEmailProviderOnStartup } from './services/authService.js';
+import { initializeFirebaseAdminOnStartup } from './services/firebaseAdminService.js';
 import { authRouter } from './routes/auth.js';
 import { marketsRouter } from './routes/markets.js';
 import { connectionsRouter } from './routes/connections.js';
 import { alertsRouter } from './routes/alerts.js';
+import { notificationsRouter } from './routes/notifications.js';
+import { setOnAlertsTriggeredHandler } from './services/alertEngine.js';
+import { dispatchNotificationsForTriggeredAlerts } from './services/notificationService.js';
 import { backtestRouter } from './routes/backtest.js';
 import { paperRouter } from './routes/paper.js';
 import { subscriptionsRouter } from './routes/subscriptions.js';
@@ -34,6 +38,7 @@ import {
 import { attachWebSocketServer } from './wsServer.js';
 
 initDatabase();
+setOnAlertsTriggeredHandler(dispatchNotificationsForTriggeredAlerts);
 
 const envValidation = validateSecurityEnvironment();
 for (const warning of envValidation.warnings) {
@@ -100,6 +105,7 @@ app.use('/api/admin', adminRouter);
 app.use('/api/markets', marketsRouter);
 app.use('/api/connections', connectionsRouter);
 app.use('/api/alerts', alertsRouter);
+app.use('/api/notifications', notificationsRouter);
 app.use('/api/backtest', backtestRouter);
 app.use('/api/paper', paperRouter);
 app.use('/api/subscriptions', subscriptionsRouter);
@@ -157,6 +163,14 @@ server.listen(config.port, config.host, () => {
       console.warn(`[TradePilot Email Warning] (${status.provider}:${status.status}) ${status.detail}`);
     }
   });
+  const firebaseDiag = initializeFirebaseAdminOnStartup();
+  if (firebaseDiag.initialized) {
+    console.log(`[TradePilot Firebase] ${firebaseDiag.detail}`);
+  } else {
+    console.warn(
+      `[TradePilot Firebase Warning] (${firebaseDiag.status}; envFilesLoaded=${firebaseDiag.envFilesLoaded}, projectId=${firebaseDiag.hasProjectId}, clientEmail=${firebaseDiag.hasClientEmail}, privateKey=${firebaseDiag.hasPrivateKey}, serviceAccountJson=${firebaseDiag.hasServiceAccountJson}) ${firebaseDiag.detail}`
+    );
+  }
 });
 
 let shuttingDown = false;

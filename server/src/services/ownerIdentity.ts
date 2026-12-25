@@ -1,4 +1,4 @@
-import { config, isWebsiteOtpPreviewEnabled, normalizeOwnerPhone } from '../config.js';
+import { config, normalizeOwnerPhone } from '../config.js';
 import { db } from '../db.js';
 
 export function normalizeOwnerEmail(raw: string | null | undefined): string {
@@ -45,27 +45,11 @@ export function matchesConfiguredOwnerPhone(
   return list.some((configured) => normalizeOwnerPhoneNumber(configured) === norm);
 }
 
-function hasPreviewAuthMethod(raw: string | null | undefined): boolean {
-  if (!raw) return false;
-  try {
-    const parsed = JSON.parse(raw);
-    return (
-      Array.isArray(parsed) &&
-      (parsed.includes('website_otp_preview') ||
-        parsed.includes('in_app_otp') ||
-        parsed.includes('demo_otp'))
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Centralized backend admin identification function.
  * Never trusts client-provided role claims.
- * Assigns 'admin' strictly when verified email or verified mobile (or authorized
- * non-production website OTP preview completion) matches configured backend
- * ADMIN_EMAIL / ADMIN_PHONE. Never downgrades an existing 'admin'.
+ * Assigns 'admin' strictly when verified email or verified mobile
+ * matches configured backend ADMIN_EMAIL / ADMIN_PHONE. Never downgrades an existing 'admin'.
  */
 export function resolveOwnerRole(
   params: {
@@ -78,7 +62,6 @@ export function resolveOwnerRole(
     mobileVerified?: boolean | number;
     authenticationMethods?: string | null;
     existingRole?: string | null;
-    allowWebsitePreview?: boolean;
   },
   overrides?: { ownerEmails?: string[]; ownerPhones?: string[] }
 ): 'admin' | 'user' {
@@ -86,12 +69,8 @@ export function resolveOwnerRole(
     return 'admin';
   }
 
-  const canUsePreview =
-    isWebsiteOtpPreviewEnabled() &&
-    (Boolean(params.allowWebsitePreview) || hasPreviewAuthMethod(params.authenticationMethods));
-
-  const emailTrusted = Boolean(params.emailVerified) || canUsePreview;
-  const mobileTrusted = Boolean(params.mobileVerified) || canUsePreview;
+  const emailTrusted = Boolean(params.emailVerified);
+  const mobileTrusted = Boolean(params.mobileVerified);
   const effectivePhone = params.mobile ?? params.phone ?? null;
 
   const emailMatched =
@@ -142,8 +121,7 @@ export function hasCompletedRegistrationAuth(user: {
   mobile_verified?: number | boolean;
   authentication_methods?: string | null;
 }): boolean {
-  if (user.email_verified || user.mobile_verified) return true;
-  return hasPreviewAuthMethod(user.authentication_methods);
+  return Boolean(user.email_verified || user.mobile_verified);
 }
 
 function mergeMethodList(raw: string | null | undefined, additions: string[]): string {
@@ -167,25 +145,15 @@ export function findAllVerifiedOwnerAccounts(
   overrides?: {
     ownerEmails?: string[];
     ownerPhones?: string[];
-  },
-  allowDevPreviewAdmins = false
+  }
 ) {
-  const canMatchPreview = allowDevPreviewAdmins && isWebsiteOtpPreviewEnabled();
   const candidates = db
     .prepare(
       `SELECT id, email, canonical_email, email_verified, mobile, canonical_mobile, mobile_verified,
               password_hash, authentication_methods, role, is_active
        FROM users
        WHERE is_active = 1
-         AND (
-           email_verified = 1
-           OR mobile_verified = 1
-           ${
-             canMatchPreview
-               ? "OR authentication_methods LIKE '%website_otp_preview%' OR authentication_methods LIKE '%in_app_otp%'"
-               : ''
-           }
-         )
+         AND (email_verified = 1 OR mobile_verified = 1)
        ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC`
     )
     .all() as Array<{
@@ -202,26 +170,16 @@ export function findAllVerifiedOwnerAccounts(
     is_active: number;
   }>;
 
-  return candidates.filter((row) => {
-    if (isVerifiedOwnerAccount(row, overrides)) return true;
-    if (!canMatchPreview || !hasPreviewAuthMethod(row.authentication_methods)) return false;
-    return (
-      matchesConfiguredOwnerEmail(row.email, true, overrides?.ownerEmails) ||
-      matchesConfiguredOwnerEmail(row.canonical_email, true, overrides?.ownerEmails) ||
-      matchesConfiguredOwnerPhone(row.mobile, true, overrides?.ownerPhones) ||
-      matchesConfiguredOwnerPhone(row.canonical_mobile, true, overrides?.ownerPhones)
-    );
-  });
+  return candidates.filter((row) => isVerifiedOwnerAccount(row, overrides));
 }
 
 export function findExistingVerifiedOwnerAccount(
   overrides?: {
     ownerEmails?: string[];
     ownerPhones?: string[];
-  },
-  allowDevPreviewAdmins = false
+  }
 ) {
-  return findAllVerifiedOwnerAccounts(overrides, allowDevPreviewAdmins)[0] ?? null;
+  return findAllVerifiedOwnerAccounts(overrides)[0] ?? null;
 }
 
 /**
@@ -236,11 +194,9 @@ export function consolidateVerifiedOwnerCredential(
     passwordHash?: string | null;
     name?: string | null;
     authMethods?: string[];
-    allowDevPreview?: boolean;
   },
   overrides?: { ownerEmails?: string[]; ownerPhones?: string[] }
 ): string | null {
-  const canDevPreview = Boolean(params.allowDevPreview && isWebsiteOtpPreviewEnabled());
   const emailMatch =
     params.verifiedEmail &&
     matchesConfiguredOwnerEmail(params.verifiedEmail, true, overrides?.ownerEmails);
@@ -250,7 +206,7 @@ export function consolidateVerifiedOwnerCredential(
 
   if (!emailMatch && !phoneMatch) return null;
 
-  const ownerRows = findAllVerifiedOwnerAccounts(overrides, canDevPreview);
+  const ownerRows = findAllVerifiedOwnerAccounts(overrides);
   if (ownerRows.length === 0) return null;
 
   const now = new Date().toISOString();
@@ -321,17 +277,16 @@ export function consolidateVerifiedOwnerCredential(
       return null;
     }
     const nextMethods = mergeMethodList(targetOwner.authentication_methods, params.authMethods || []);
-    const markVerified = canDevPreview ? targetOwner.email_verified : 1;
     const attachPhone =
       normPhone && !targetOwner.mobile && (!existingPhoneOwner || existingPhoneOwner.id === targetOwner.id)
         ? normPhone
         : null;
-    const markPhoneVerified = attachPhone && !canDevPreview ? 1 : targetOwner.mobile_verified;
+    const markPhoneVerified = attachPhone ? 1 : targetOwner.mobile_verified;
     db.prepare(
       `UPDATE users
        SET email = COALESCE(email, ?),
            canonical_email = COALESCE(canonical_email, ?),
-           email_verified = ?,
+           email_verified = 1,
            mobile = COALESCE(mobile, ?),
            canonical_mobile = COALESCE(canonical_mobile, ?),
            mobile_verified = ?,
@@ -343,7 +298,6 @@ export function consolidateVerifiedOwnerCredential(
     ).run(
       normEmail,
       canonEmail,
-      markVerified,
       attachPhone,
       attachPhone,
       markPhoneVerified,
@@ -368,18 +322,17 @@ export function consolidateVerifiedOwnerCredential(
       return null;
     }
     const nextMethods = mergeMethodList(targetOwner.authentication_methods, params.authMethods || []);
-    const markVerified = canDevPreview ? targetOwner.mobile_verified : 1;
     db.prepare(
       `UPDATE users
        SET mobile = COALESCE(mobile, ?),
            canonical_mobile = COALESCE(canonical_mobile, ?),
-           mobile_verified = ?,
+           mobile_verified = 1,
            password_hash = COALESCE(password_hash, ?),
            authentication_methods = ?,
            role = 'admin',
            updated_at = ?
        WHERE id = ?`
-    ).run(normPhone, normPhone, markVerified, params.passwordHash ?? null, nextMethods, now, targetOwner.id);
+    ).run(normPhone, normPhone, params.passwordHash ?? null, nextMethods, now, targetOwner.id);
     return targetOwner.id;
   }
 

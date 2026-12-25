@@ -39,6 +39,7 @@ import { CryptoMarketSelector } from './components/CryptoMarketSelector';
 import { MarketsDirectoryView } from './components/MarketsDirectoryView';
 import { MarketScannerView } from './components/MarketScannerView';
 import { NewsEventsView } from './components/NewsEventsView';
+import { NotificationBell } from './components/NotificationBell';
 import { PaperTradingView } from './components/PaperTradingView';
 import { ProfileSettingsView } from './components/ProfileSettingsView';
 import { SubscriptionsView } from './components/SubscriptionsView';
@@ -48,6 +49,7 @@ import { TradingChart } from './components/TradingChart';
 import { IconButton, PriceDisplay, SearchInput } from './components/ui';
 import { WatchlistView } from './components/WatchlistView';
 import { useTheme } from './theme';
+import { playAlertNotificationSound } from './utils/notificationSound';
 import type { ChartDrawing } from './drawings/types';
 import {
   DEFAULT_INDICATOR_CONFIGS,
@@ -62,11 +64,13 @@ import type {
   IndicatorBundle,
   MarketCategory,
   MarketInstrument,
+  NotificationPreferences,
   OhlcvBar,
   OrderBookSnapshot,
   QuoteSnapshot,
   SavedChartLayout,
   Timeframe,
+  UserNotificationRecord,
   UserProfile,
 } from './types';
 
@@ -97,7 +101,34 @@ const LOCAL_DRAWINGS_PREFIX = 'tradepilot_drawings_v1_';
 const LOCAL_INDICATORS_KEY = 'tradepilot_active_indicators_v1';
 const LOCAL_PRESETS_KEY = 'tradepilot_indicator_presets_v1';
 const LOCAL_AI_STATE_KEY = 'tradepilot_ai_state_v1';
+const LOCAL_ACTIVE_ALERTS_KEY = 'tradepilot_guest_active_alerts_v1';
 const ALL_TFS: Timeframe[] = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h'];
+
+interface ChartActiveAlert {
+  id: string;
+  symbol: string;
+  threshold: number;
+  referencePrice?: number | null;
+}
+
+function readGuestActiveAlerts(): Record<string, ChartActiveAlert> {
+  try {
+    const raw = localStorage.getItem(LOCAL_ACTIVE_ALERTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, ChartActiveAlert>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeGuestActiveAlerts(map: Record<string, ChartActiveAlert>): void {
+  try {
+    localStorage.setItem(LOCAL_ACTIVE_ALERTS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 interface SymbolAiPersistedEntry {
   analysis: AiAnalysisResult | null;
@@ -135,9 +166,9 @@ function writePersistedAiStore(store: PersistedAiStore): void {
     const trimmedStore: PersistedAiStore =
       keys.length > 30
         ? {
-            autoHideMs: store.autoHideMs,
-            bySymbol: Object.fromEntries(keys.slice(-30).map((k) => [k, store.bySymbol[k]])),
-          }
+          autoHideMs: store.autoHideMs,
+          bySymbol: Object.fromEntries(keys.slice(-30).map((k) => [k, store.bySymbol[k]])),
+        }
         : store;
     localStorage.setItem(LOCAL_AI_STATE_KEY, JSON.stringify(trimmedStore));
   } catch {
@@ -176,13 +207,12 @@ const LiveFreshnessBadge = memo(function LiveFreshnessBadge({
 
   return (
     <div
-      className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border ${
-        freshnessStatus === 'LIVE'
+      className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border ${freshnessStatus === 'LIVE'
           ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500'
           : freshnessStatus === 'DELAYED' || freshnessStatus === 'UNCONFIGURED'
             ? 'bg-amber-500/10 border-amber-500/30 text-amber-500'
             : 'bg-rose-500/10 border-rose-500/30 text-rose-500'
-      }`}
+        }`}
     >
       <Radio className="w-3 h-3" />
       {freshnessStatus === 'LIVE'
@@ -289,6 +319,50 @@ export function App() {
   selectedSymbolRef.current = selectedSymbol;
   timeframeRef.current = timeframe;
   const [alertToast, setAlertToast] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<UserNotificationRecord[]>([]);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences | null>(null);
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
+  const handledAlertEventIdsRef = useRef<Set<string>>(new Set());
+  const [activeAlertsBySymbol, setActiveAlertsBySymbol] = useState<Record<string, ChartActiveAlert>>(
+    () => readGuestActiveAlerts()
+  );
+
+  function clearActiveAlertFromState(symbolToClear: string) {
+    setActiveAlertsBySymbol((prev) => {
+      if (!prev[symbolToClear]) return prev;
+      const next = { ...prev };
+      delete next[symbolToClear];
+      if (!user) writeGuestActiveAlerts(next);
+      return next;
+    });
+  }
+
+  function handleIncomingNotification(
+    incoming: UserNotificationRecord,
+    soundEnabled: boolean
+  ) {
+    if (seenNotificationIdsRef.current.has(incoming.id)) return;
+    seenNotificationIdsRef.current.add(incoming.id);
+    if (incoming.alertEventId) {
+      handledAlertEventIdsRef.current.add(incoming.alertEventId);
+    }
+    if (incoming.symbol) {
+      clearActiveAlertFromState(incoming.symbol);
+    }
+    setNotifications((prev) => {
+      if (prev.some((n) => n.id === incoming.id)) return prev;
+      return [incoming, ...prev].slice(0, 50);
+    });
+    if (!incoming.isRead) {
+      setUnreadNotifications((c) => c + 1);
+    }
+    setAlertToast(incoming.message);
+    setTimeout(() => setAlertToast(null), 8000);
+    if (soundEnabled) {
+      void playAlertNotificationSound();
+    }
+  }
 
   function sendCandleSubscription(ws: WebSocket | null, symbol: string, tf: Timeframe) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -302,17 +376,44 @@ export function App() {
     try {
       const res = await api.me();
       setUser(res.user);
-      const [wl, lay, indCfg] = await Promise.all([
+      const [wl, lay, indCfg, notifRes, alertsRes] = await Promise.all([
         api.getWatchlist(),
         api.getLayouts(),
         api.getIndicatorConfigs(),
+        api.getNotifications(40).catch(() => null),
+        api.getAlerts().catch(() => null),
       ]);
       setWatchlist(new Set(wl.items.map((i) => i.symbol)));
       setLayouts(lay.layouts);
       setIndicatorConfigs(Array.isArray(indCfg.active) ? indCfg.active : []);
       setIndicatorPresets(indCfg.presets);
+      if (alertsRes) {
+        const nextMap: Record<string, ChartActiveAlert> = {};
+        for (const a of alertsRes.alerts) {
+          if (a.status === 'active' && !nextMap[a.symbol]) {
+            nextMap[a.symbol] = {
+              id: a.id,
+              symbol: a.symbol,
+              threshold: a.threshold,
+              referencePrice: a.reference_price ?? null,
+            };
+          }
+        }
+        setActiveAlertsBySymbol(nextMap);
+      }
+      if (notifRes) {
+        seenNotificationIdsRef.current = new Set(notifRes.notifications.map((n) => n.id));
+        setNotifications(notifRes.notifications);
+        setUnreadNotifications(notifRes.unreadCount);
+        setNotificationPrefs(notifRes.preferences);
+      }
     } catch {
       setUser(null);
+      seenNotificationIdsRef.current.clear();
+      setNotifications([]);
+      setUnreadNotifications(0);
+      setNotificationPrefs(null);
+      setActiveAlertsBySymbol(readGuestActiveAlerts());
       try {
         const guestLayouts = JSON.parse(localStorage.getItem(LOCAL_LAYOUTS_KEY) || '[]');
         setLayouts(Array.isArray(guestLayouts) ? guestLayouts : []);
@@ -418,8 +519,8 @@ export function App() {
               )
                 .toISOString()
                 .slice(0, 10)} → ${new Date(merged[merged.length - 1].time * 1000)
-                .toISOString()
-                .slice(0, 10)}).`,
+                  .toISOString()
+                  .slice(0, 10)}).`,
             },
           };
         });
@@ -440,7 +541,7 @@ export function App() {
     if (!isAdminUser && credits && !credits.canRunAnalysis) {
       setAiError(
         credits.blockedReason ||
-          'Free AI Analyses Used: 10 / 10 (Remaining: 0). Upgrade to Monthly (₹1,999) or Yearly (₹23,599) to continue.'
+        'Free AI Analyses Used: 10 / 10 (Remaining: 0). Upgrade to Monthly (₹1,999) or Yearly (₹23,599) to continue.'
       );
       setAiNeedsUpgrade(credits.mode === 'EXHAUSTED_FREE');
       if (credits.mode === 'EXHAUSTED_FREE') {
@@ -493,7 +594,7 @@ export function App() {
     api
       .getCatalog()
       .then((res) => setCatalog(res.instruments))
-      .catch(() => {});
+      .catch(() => { });
     refreshQuotes();
   }, []);
 
@@ -544,7 +645,7 @@ export function App() {
       pendingDrawingsRef.current = { symbol: targetSym, drawings: next };
       drawingsSaveTimerRef.current = setTimeout(() => {
         pendingDrawingsRef.current = null;
-        api.saveDrawings(targetSym, next).catch(() => {});
+        api.saveDrawings(targetSym, next).catch(() => { });
       }, 300);
     }
   }
@@ -686,166 +787,177 @@ export function App() {
         ws = socket;
         wsRef.current = socket;
 
-      socket.onopen = () => {
-        if (disposed) {
-          socket.close(1000, 'Client unmounted');
-          return;
-        }
-        const wasReconnect = attempt > 0;
-        attempt = 0;
-        lastServerActivity = Date.now();
-        lastSentSubRef.current = null;
-        setWsConnected(true);
-        console.info(`[TradePilot WS] Connected (${wsUrl})${wasReconnect ? ' [reconnected]' : ''}`);
-
-        const activeSym = selectedSymbolRef.current;
-        const activeTf = timeframeRef.current;
-        sendCandleSubscription(socket, activeSym, activeTf);
-
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
-        heartbeatTimer = setInterval(() => {
-          if (disposed || socket.readyState !== WebSocket.OPEN) return;
-          if (Date.now() - lastServerActivity > 65000) {
-            console.warn('[TradePilot WS] Heartbeat timeout; recycling connection.');
-            socket.close(4000, 'Heartbeat timeout');
+        socket.onopen = () => {
+          if (disposed) {
+            socket.close(1000, 'Client unmounted');
             return;
           }
-          socket.send(JSON.stringify({ type: 'PING' }));
-        }, 25000);
-
-        if (wasReconnect) {
-          // Reconcile missed recent candles via REST without resetting zoom or drawings
-          api
-            .getCandles(activeSym, activeTf, { limit: 60 })
-            .then((fresh) => {
-              if (disposed || fresh.status !== 'LIVE' || fresh.bars.length === 0) return;
-              setCandles((prev) => {
-                if (!prev || prev.symbol !== fresh.symbol || prev.timeframe !== fresh.timeframe) {
-                  return prev;
-                }
-                const byTime = new Map<number, OhlcvBar>();
-                for (const b of prev.bars) byTime.set(b.time, b);
-                for (const b of fresh.bars) byTime.set(b.time, b);
-                const merged = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
-                return { ...prev, bars: merged, lastUpdated: fresh.lastUpdated };
-              });
-            })
-            .catch(() => {});
-        }
-      };
-
-      socket.onclose = (evt) => {
-        if (heartbeatTimer) {
-          clearInterval(heartbeatTimer);
-          heartbeatTimer = null;
-        }
-        if (wsRef.current === socket) {
-          wsRef.current = null;
+          const wasReconnect = attempt > 0;
+          attempt = 0;
+          lastServerActivity = Date.now();
           lastSentSubRef.current = null;
-        }
-        setWsConnected(false);
-        if (disposed) return;
+          setWsConnected(true);
+          console.info(`[TradePilot WS] Connected (${wsUrl})${wasReconnect ? ' [reconnected]' : ''}`);
 
-        scheduleReconnect(`Closed (code=${evt.code})`);
-      };
+          const activeSym = selectedSymbolRef.current;
+          const activeTf = timeframeRef.current;
+          sendCandleSubscription(socket, activeSym, activeTf);
 
-      socket.onerror = () => {
-        if (disposed) return;
-        setWsConnected(false);
-        console.warn('[TradePilot WS] Socket error encountered.');
-      };
+          if (heartbeatTimer) clearInterval(heartbeatTimer);
+          heartbeatTimer = setInterval(() => {
+            if (disposed || socket.readyState !== WebSocket.OPEN) return;
+            if (Date.now() - lastServerActivity > 65000) {
+              console.warn('[TradePilot WS] Heartbeat timeout; recycling connection.');
+              socket.close(4000, 'Heartbeat timeout');
+              return;
+            }
+            socket.send(JSON.stringify({ type: 'PING' }));
+          }, 25000);
 
-      socket.onmessage = (evt) => {
-        lastServerActivity = Date.now();
-        try {
-          const msg = JSON.parse(evt.data) as {
-            type: string;
-            quotes?: QuoteSnapshot[];
-            symbol?: string;
-            timeframe?: Timeframe;
-            bar?: OhlcvBar;
-            bars?: OhlcvBar[];
-            lastUpdated?: string;
-            event?: { message: string };
-          };
-          if (msg.type === 'HEARTBEAT' || msg.type === 'PONG' || msg.type === 'WELCOME') {
-            return;
+          if (wasReconnect) {
+            // Reconcile missed recent candles via REST without resetting zoom or drawings
+            api
+              .getCandles(activeSym, activeTf, { limit: 60 })
+              .then((fresh) => {
+                if (disposed || fresh.status !== 'LIVE' || fresh.bars.length === 0) return;
+                setCandles((prev) => {
+                  if (!prev || prev.symbol !== fresh.symbol || prev.timeframe !== fresh.timeframe) {
+                    return prev;
+                  }
+                  const byTime = new Map<number, OhlcvBar>();
+                  for (const b of prev.bars) byTime.set(b.time, b);
+                  for (const b of fresh.bars) byTime.set(b.time, b);
+                  const merged = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+                  return { ...prev, bars: merged, lastUpdated: fresh.lastUpdated };
+                });
+              })
+              .catch(() => { });
           }
-          if (msg.type === 'QUOTES_UPDATE' && msg.quotes) {
-            for (const q of msg.quotes) {
-              pendingQuotePatches[q.symbol] = q;
-            }
-            hasPendingQuotes = true;
-            if (wsFlushRafId === null) {
-              wsFlushRafId = requestAnimationFrame(() => {
-                wsFlushRafId = null;
-                if (disposed) return;
-                if (hasPendingQuotes) {
-                  hasPendingQuotes = false;
-                  const batch = { ...pendingQuotePatches };
-                  for (const k of Object.keys(pendingQuotePatches)) delete pendingQuotePatches[k];
-                  setQuotesMap((prev) => ({ ...prev, ...batch }));
-                }
-                if (pendingCandle) {
-                  const nextBar = pendingCandle;
-                  pendingCandle = null;
-                  setLiveBarUpdate(nextBar);
-                }
-              });
-            }
-          } else if (msg.type === 'CANDLE_UPDATE' && msg.symbol && msg.timeframe && msg.bar) {
-            pendingCandle = {
-              symbol: msg.symbol,
-              timeframe: msg.timeframe,
-              bar: msg.bar,
-              lastUpdated: msg.lastUpdated || new Date().toISOString(),
+        };
+
+        socket.onclose = (evt) => {
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+          }
+          if (wsRef.current === socket) {
+            wsRef.current = null;
+            lastSentSubRef.current = null;
+          }
+          setWsConnected(false);
+          if (disposed) return;
+
+          scheduleReconnect(`Closed (code=${evt.code})`);
+        };
+
+        socket.onerror = () => {
+          if (disposed) return;
+          setWsConnected(false);
+          console.warn('[TradePilot WS] Socket error encountered.');
+        };
+
+        socket.onmessage = (evt) => {
+          lastServerActivity = Date.now();
+          try {
+            const msg = JSON.parse(evt.data) as {
+              type: string;
+              quotes?: QuoteSnapshot[];
+              symbol?: string;
+              timeframe?: Timeframe;
+              bar?: OhlcvBar;
+              bars?: OhlcvBar[];
+              lastUpdated?: string;
+              event?: { id?: string; symbol?: string; message: string };
+              notification?: UserNotificationRecord;
+              soundEnabled?: boolean;
             };
-            if (wsFlushRafId === null) {
-              wsFlushRafId = requestAnimationFrame(() => {
-                wsFlushRafId = null;
-                if (disposed) return;
-                if (hasPendingQuotes) {
-                  hasPendingQuotes = false;
-                  const batch = { ...pendingQuotePatches };
-                  for (const k of Object.keys(pendingQuotePatches)) delete pendingQuotePatches[k];
-                  setQuotesMap((prev) => ({ ...prev, ...batch }));
-                }
-                if (pendingCandle) {
-                  const nextBar = pendingCandle;
-                  pendingCandle = null;
-                  setLiveBarUpdate(nextBar);
-                }
-              });
+            if (msg.type === 'HEARTBEAT' || msg.type === 'PONG' || msg.type === 'WELCOME') {
+              return;
             }
-          } else if (
-            msg.type === 'WS_RECONCILED' &&
-            msg.symbol &&
-            msg.timeframe &&
-            Array.isArray(msg.bars) &&
-            msg.bars.length > 0
-          ) {
-            const sym = msg.symbol;
-            const tf = msg.timeframe;
-            const incomingBars = msg.bars;
-            setCandles((prev) => {
-              if (!prev || prev.symbol !== sym || prev.timeframe !== tf) return prev;
-              const byTime = new Map<number, OhlcvBar>();
-              for (const b of prev.bars) byTime.set(b.time, b);
-              for (const b of incomingBars) byTime.set(b.time, b);
-              return {
-                ...prev,
-                bars: Array.from(byTime.values()).sort((a, b) => a.time - b.time),
+            if (msg.type === 'QUOTES_UPDATE' && msg.quotes) {
+              for (const q of msg.quotes) {
+                pendingQuotePatches[q.symbol] = q;
+              }
+              hasPendingQuotes = true;
+              if (wsFlushRafId === null) {
+                wsFlushRafId = requestAnimationFrame(() => {
+                  wsFlushRafId = null;
+                  if (disposed) return;
+                  if (hasPendingQuotes) {
+                    hasPendingQuotes = false;
+                    const batch = { ...pendingQuotePatches };
+                    for (const k of Object.keys(pendingQuotePatches)) delete pendingQuotePatches[k];
+                    setQuotesMap((prev) => ({ ...prev, ...batch }));
+                  }
+                  if (pendingCandle) {
+                    const nextBar = pendingCandle;
+                    pendingCandle = null;
+                    setLiveBarUpdate(nextBar);
+                  }
+                });
+              }
+            } else if (msg.type === 'CANDLE_UPDATE' && msg.symbol && msg.timeframe && msg.bar) {
+              pendingCandle = {
+                symbol: msg.symbol,
+                timeframe: msg.timeframe,
+                bar: msg.bar,
                 lastUpdated: msg.lastUpdated || new Date().toISOString(),
               };
-            });
-          } else if (msg.type === 'ALERT_TRIGGERED' && msg.event) {
-            setAlertToast(msg.event.message);
-            setTimeout(() => setAlertToast(null), 8000);
+              if (wsFlushRafId === null) {
+                wsFlushRafId = requestAnimationFrame(() => {
+                  wsFlushRafId = null;
+                  if (disposed) return;
+                  if (hasPendingQuotes) {
+                    hasPendingQuotes = false;
+                    const batch = { ...pendingQuotePatches };
+                    for (const k of Object.keys(pendingQuotePatches)) delete pendingQuotePatches[k];
+                    setQuotesMap((prev) => ({ ...prev, ...batch }));
+                  }
+                  if (pendingCandle) {
+                    const nextBar = pendingCandle;
+                    pendingCandle = null;
+                    setLiveBarUpdate(nextBar);
+                  }
+                });
+              }
+            } else if (
+              msg.type === 'WS_RECONCILED' &&
+              msg.symbol &&
+              msg.timeframe &&
+              Array.isArray(msg.bars) &&
+              msg.bars.length > 0
+            ) {
+              const sym = msg.symbol;
+              const tf = msg.timeframe;
+              const incomingBars = msg.bars;
+              setCandles((prev) => {
+                if (!prev || prev.symbol !== sym || prev.timeframe !== tf) return prev;
+                const byTime = new Map<number, OhlcvBar>();
+                for (const b of prev.bars) byTime.set(b.time, b);
+                for (const b of incomingBars) byTime.set(b.time, b);
+                return {
+                  ...prev,
+                  bars: Array.from(byTime.values()).sort((a, b) => a.time - b.time),
+                  lastUpdated: msg.lastUpdated || new Date().toISOString(),
+                };
+              });
+            } else if (msg.type === 'NOTIFICATION' && msg.notification) {
+              handleIncomingNotification(msg.notification, msg.soundEnabled !== false);
+            } else if (msg.type === 'ALERT_TRIGGERED' && msg.event) {
+              if (msg.event.symbol) {
+                clearActiveAlertFromState(msg.event.symbol);
+              }
+              const evtId = msg.event.id;
+              if (!evtId || !handledAlertEventIdsRef.current.has(evtId)) {
+                if (evtId) handledAlertEventIdsRef.current.add(evtId);
+                setAlertToast(msg.event.message);
+                setTimeout(() => setAlertToast(null), 8000);
+              }
+            }
+          } catch {
+            // Ignore malformed WS message
           }
-        } catch {
-          // Ignore malformed WS message
-        }
-      };
+        };
       } finally {
         isConnectingAttempt = false;
       }
@@ -929,6 +1041,106 @@ export function App() {
     [candles?.supportedTimeframes, selectedQuote?.supportedTimeframes]
   );
 
+  async function handleSaveSymbolAlert(threshold: number, referencePrice?: number) {
+    const targetSym = selectedSymbol;
+    const liveRef =
+      referencePrice ??
+      (liveBarUpdate && liveBarUpdate.symbol === targetSym ? liveBarUpdate.bar.close : undefined) ??
+      quotesMap[targetSym]?.price ??
+      undefined;
+
+    if (user) {
+      const res = await api.createAlert({
+        symbol: targetSym,
+        conditionType: 'PRICE_CROSS',
+        threshold,
+        ...(liveRef !== undefined && liveRef > 0 ? { referencePrice: liveRef } : {}),
+      });
+      setActiveAlertsBySymbol((prev) => ({
+        ...prev,
+        [targetSym]: {
+          id: res.alert.id,
+          symbol: res.alert.symbol,
+          threshold: res.alert.threshold,
+          referencePrice: res.alert.reference_price ?? liveRef ?? null,
+        },
+      }));
+      return;
+    }
+
+    const guestAlert: ChartActiveAlert = {
+      id: `guest-alert-${targetSym}`,
+      symbol: targetSym,
+      threshold,
+      referencePrice: liveRef ?? null,
+    };
+    setActiveAlertsBySymbol((prev) => {
+      const next = { ...prev, [targetSym]: guestAlert };
+      writeGuestActiveAlerts(next);
+      return next;
+    });
+  }
+
+  async function handleClearSymbolAlert() {
+    const targetSym = selectedSymbol;
+    clearActiveAlertFromState(targetSym);
+    if (user) {
+      await api.deleteActiveAlertForSymbol(targetSym).catch(() => {});
+    }
+  }
+
+  // Evaluate guest active chart alerts cleanly against real-time WebSocket candle & quote updates
+  useEffect(() => {
+    if (user) return;
+    const activeList = Object.values(activeAlertsBySymbol);
+    if (activeList.length === 0) return;
+
+    let changed = false;
+    const nextMap: Record<string, ChartActiveAlert> = { ...activeAlertsBySymbol };
+
+    for (const alert of activeList) {
+      const liveTickPrice =
+        liveBarUpdate && liveBarUpdate.symbol === alert.symbol
+          ? liveBarUpdate.bar.close
+          : quotesMap[alert.symbol]?.status === 'LIVE'
+            ? quotesMap[alert.symbol]?.price
+            : null;
+
+      if (liveTickPrice === null || liveTickPrice === undefined || !Number.isFinite(liveTickPrice)) {
+        continue;
+      }
+
+      const baseline = alert.referencePrice;
+      if (baseline === null || baseline === undefined || !Number.isFinite(baseline)) {
+        nextMap[alert.symbol] = { ...alert, referencePrice: liveTickPrice };
+        changed = true;
+        continue;
+      }
+
+      const crossedUp = baseline < alert.threshold && liveTickPrice >= alert.threshold;
+      const crossedDown = baseline > alert.threshold && liveTickPrice <= alert.threshold;
+      if (crossedUp || crossedDown) {
+        const directionText = crossedUp ? 'crossed above' : 'dropped below';
+        const qInfo = quotesMap[alert.symbol];
+        const currency = qInfo?.currency || 'USD';
+        const msg = `${alert.symbol} ${directionText} ${alert.threshold} (real price: ${liveTickPrice} ${currency})`;
+        delete nextMap[alert.symbol];
+        changed = true;
+        setAlertToast(msg);
+        setTimeout(() => setAlertToast(null), 8000);
+        void playAlertNotificationSound();
+      } else if (liveTickPrice !== alert.threshold && baseline !== liveTickPrice) {
+        nextMap[alert.symbol] = { ...alert, referencePrice: liveTickPrice };
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      writeGuestActiveAlerts(nextMap);
+      setActiveAlertsBySymbol(nextMap);
+    }
+  }, [user, quotesMap, liveBarUpdate, activeAlertsBySymbol]);
+
   const chartHandlersRef = useRef({
     loadSymbolDetails,
     handleLoadOlderHistory,
@@ -945,6 +1157,8 @@ export function App() {
     handleHideAiDrawings,
     handleShowAiDrawings,
     handleRemoveAiDrawings,
+    handleSaveSymbolAlert,
+    handleClearSymbolAlert,
     selectSymbolAndOpenChart,
     toggleWatchlist,
     refreshQuotes,
@@ -968,6 +1182,8 @@ export function App() {
     handleHideAiDrawings,
     handleShowAiDrawings,
     handleRemoveAiDrawings,
+    handleSaveSymbolAlert,
+    handleClearSymbolAlert,
     selectSymbolAndOpenChart,
     toggleWatchlist,
     refreshQuotes,
@@ -1033,6 +1249,15 @@ export function App() {
   const onChartRemoveAiDrawings = useCallback(() => chartHandlersRef.current.handleRemoveAiDrawings(), []);
   const onChartToggleAiLevels = useCallback(() => setShowAiLevels((v) => !v), []);
   const onChartToggleAiBoxes = useCallback(() => setShowAiBoxes((v) => !v), []);
+  const onChartSaveSymbolAlert = useCallback(
+    (threshold: number, referencePrice?: number) =>
+      chartHandlersRef.current.handleSaveSymbolAlert(threshold, referencePrice),
+    []
+  );
+  const onChartClearSymbolAlert = useCallback(
+    () => chartHandlersRef.current.handleClearSymbolAlert(),
+    []
+  );
   const onSelectorSelectSymbol = useCallback(
     (sym: string) => chartHandlersRef.current.selectSymbolAndOpenChart(sym),
     []
@@ -1153,7 +1378,7 @@ export function App() {
       const pending = pendingDrawingsRef.current;
       pendingDrawingsRef.current = null;
       if (drawingsSaveTimerRef.current) clearTimeout(drawingsSaveTimerRef.current);
-      api.saveDrawings(pending.symbol, pending.drawings).catch(() => {});
+      api.saveDrawings(pending.symbol, pending.drawings).catch(() => { });
     }
 
     const normQuery = symbol.trim().toUpperCase();
@@ -1289,7 +1514,7 @@ export function App() {
     if (user) {
       if (indicatorsSaveTimerRef.current) clearTimeout(indicatorsSaveTimerRef.current);
       indicatorsSaveTimerRef.current = setTimeout(() => {
-        api.saveActiveIndicatorConfigs(next).catch(() => {});
+        api.saveActiveIndicatorConfigs(next).catch(() => { });
       }, 300);
     }
   }
@@ -1475,7 +1700,6 @@ export function App() {
     { id: 'NEWS', label: 'News', icon: <Newspaper className="w-4 h-4" /> },
     { id: 'BACKTESTING', label: 'Backtesting', icon: <FlaskConical className="w-4 h-4" /> },
     { id: 'WATCHLIST', label: 'Watchlist', icon: <Star className="w-4 h-4" /> },
-    { id: 'ALERTS', label: 'Alerts', icon: <Bell className="w-4 h-4" /> },
     { id: 'JOURNAL', label: 'Trade Journal', icon: <BookOpen className="w-4 h-4" /> },
     { id: 'PAPER_TRADING', label: 'Paper Trading', icon: <Wallet className="w-4 h-4" /> },
     ...(user?.role !== 'admin'
@@ -1484,12 +1708,12 @@ export function App() {
     { id: 'SETTINGS', label: 'Profile and Settings', icon: <Settings className="w-4 h-4" /> },
     ...(user?.role === 'admin'
       ? [
-          {
-            id: 'ADMIN_SECURITY' as NavTab,
-            label: 'Admin Dashboard',
-            icon: <ShieldCheck className="w-4 h-4 text-emerald-400" />,
-          },
-        ]
+        {
+          id: 'ADMIN_SECURITY' as NavTab,
+          label: 'Admin Dashboard',
+          icon: <ShieldCheck className="w-4 h-4 text-emerald-400" />,
+        },
+      ]
       : []),
   ];
 
@@ -1567,13 +1791,12 @@ export function App() {
                       <div className="text-right font-mono text-xs shrink-0">
                         <div className="tp-text font-semibold">{formatDisplayPrice(q)}</div>
                         <div
-                          className={`text-[10px] font-medium ${
-                            q?.changePercent === null || q?.changePercent === undefined
+                          className={`text-[10px] font-medium ${q?.changePercent === null || q?.changePercent === undefined
                               ? 'text-amber-500'
                               : q.changePercent >= 0
                                 ? 'text-emerald-400'
                                 : 'text-rose-400'
-                          }`}
+                            }`}
                         >
                           {q?.changePercent !== null && q?.changePercent !== undefined
                             ? `${q.changePercent >= 0 ? '+' : ''}${q.changePercent.toFixed(2)}%`
@@ -1611,6 +1834,48 @@ export function App() {
             latestUpdateIso={latestUpdateIso}
           />
 
+          <NotificationBell
+            isAuthenticated={Boolean(user)}
+            notifications={notifications}
+            unreadCount={unreadNotifications}
+            preferences={notificationPrefs}
+            onMarkRead={async (id) => {
+              const res = await api.markNotificationRead(id);
+              setUnreadNotifications(res.unreadCount);
+              setNotifications((prev) =>
+                prev.map((n) => (n.id === id ? { ...n, isRead: true } : n))
+              );
+            }}
+            onMarkAllRead={async () => {
+              await api.markAllNotificationsRead();
+              setUnreadNotifications(0);
+              setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+            }}
+            onDeleteNotification={async (id) => {
+              const res = await api.deleteNotification(id);
+              setUnreadNotifications(res.unreadCount);
+              setNotifications((prev) => prev.filter((n) => n.id !== id));
+            }}
+            onToggleSound={async (next) => {
+              const res = await api.updateNotificationPreferences({ soundEnabled: next });
+              setNotificationPrefs(res.preferences);
+            }}
+            onSendTest={async () => {
+              const res = await api.sendTestNotification(selectedSymbol);
+              if (res.notification) {
+                handleIncomingNotification(
+                  res.notification,
+                  notificationPrefs?.soundEnabled ?? true
+                );
+              }
+            }}
+            onOpenSettings={() => setActiveNav('ALERTS')}
+            onSelectSymbol={(sym) => {
+              selectSymbolAndOpenChart(sym, true);
+            }}
+            onRequireAuth={() => setAuthModalOpen(true)}
+          />
+
           {user ? (
             <div className="flex items-center gap-2">
               <button
@@ -1627,23 +1892,21 @@ export function App() {
                 <div className="flex items-center justify-end gap-1.5">
                   <span className="hidden sm:inline text-xs font-medium tp-text">{user.name}</span>
                   <span
-                    className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border uppercase ${
-                      user.role === 'admin'
+                    className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border uppercase ${user.role === 'admin'
                         ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
                         : 'border-sky-500/40 bg-sky-500/15 text-sky-400'
-                    }`}
+                      }`}
                   >
                     {user.role === 'admin' ? 'ADMIN' : 'USER'}
                   </span>
                 </div>
                 <div
-                  className={`hidden sm:block text-[10px] font-mono uppercase ${
-                    user.role === 'admin' || user.subscription.isPaidActive
+                  className={`hidden sm:block text-[10px] font-mono uppercase ${user.role === 'admin' || user.subscription.isPaidActive
                       ? 'text-emerald-400'
                       : (user.subscription.credits?.freeRemaining ?? 10) > 0
                         ? 'text-emerald-400'
                         : 'text-rose-400'
-                  }`}
+                    }`}
                 >
                   {user.role === 'admin' || user.subscription.credits?.mode === 'ADMIN_UNLIMITED'
                     ? 'UNLIMITED ANALYSIS'
@@ -1656,6 +1919,10 @@ export function App() {
                 onClick={async () => {
                   await api.logout();
                   setUser(null);
+                  seenNotificationIdsRef.current.clear();
+                  setNotifications([]);
+                  setUnreadNotifications(0);
+                  setNotificationPrefs(null);
                   setActiveNav((prev) => (prev === 'ADMIN_SECURITY' ? 'DASHBOARD' : prev));
                 }}
                 title="Sign out"
@@ -1734,11 +2001,10 @@ export function App() {
                   </span>
                   <button
                     onClick={() => toggleWatchlist(selectedInstrument.symbol)}
-                    className={`tp-press p-1 rounded-md cursor-pointer ${
-                      watchlist.has(selectedInstrument.symbol)
+                    className={`tp-press p-1 rounded-md cursor-pointer ${watchlist.has(selectedInstrument.symbol)
                         ? 'text-amber-400 bg-amber-500/10'
                         : 'tp-dim hover:text-amber-400'
-                    }`}
+                      }`}
                     title="Star / Watchlist"
                   >
                     <Star className="w-4 h-4" />
@@ -1760,16 +2026,15 @@ export function App() {
               <div>
                 <div className="text-[10px] tp-dim uppercase tracking-wider">24h Change</div>
                 <div
-                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold tabular-nums ${
-                    selectedQuote?.changePercent === null || selectedQuote?.changePercent === undefined
+                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold tabular-nums ${selectedQuote?.changePercent === null || selectedQuote?.changePercent === undefined
                       ? 'tp-dim tp-inset border tp-border'
                       : selectedQuote.changePercent >= 0
                         ? 'bg-emerald-500/12 text-emerald-400 border border-emerald-500/30'
                         : 'bg-rose-500/12 text-rose-400 border border-rose-500/30'
-                  }`}
+                    }`}
                 >
                   {selectedQuote?.changePercent !== null &&
-                  selectedQuote?.changePercent !== undefined
+                    selectedQuote?.changePercent !== undefined
                     ? `${selectedQuote.changePercent >= 0 ? '+' : ''}${selectedQuote.changePercent.toFixed(2)}%`
                     : '—'}
                 </div>
@@ -1812,11 +2077,10 @@ export function App() {
                   <button
                     onClick={() => setShowNewsPanel((v) => !v)}
                     title="Toggle News Panel"
-                    className={`tp-press h-8 px-2.5 rounded-lg border text-[11px] font-sans font-medium cursor-pointer ${
-                      showNewsPanel
+                    className={`tp-press h-8 px-2.5 rounded-lg border text-[11px] font-sans font-medium cursor-pointer ${showNewsPanel
                         ? 'border-sky-500/45 text-sky-400 bg-sky-500/12'
                         : 'tp-border tp-inset tp-dim hover:tp-text'
-                    }`}
+                      }`}
                   >
                     News
                   </button>
@@ -1853,11 +2117,10 @@ export function App() {
                       <div className="flex items-center gap-1.5">
                         <button
                           onClick={() => setWatchlistFilterOnly((v) => !v)}
-                          className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${
-                            watchlistFilterOnly
+                          className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${watchlistFilterOnly
                               ? 'bg-amber-500/15 border-amber-500/40 text-amber-500'
                               : 'tp-border tp-muted'
-                          }`}
+                            }`}
                         >
                           Starred
                         </button>
@@ -1878,11 +2141,10 @@ export function App() {
                           <button
                             key={tab.id}
                             onClick={() => setMarketCategory(tab.id)}
-                            className={`py-1 rounded text-[11px] font-medium border cursor-pointer ${
-                              marketCategory === tab.id
+                            className={`py-1 rounded text-[11px] font-medium border cursor-pointer ${marketCategory === tab.id
                                 ? 'bg-sky-500/15 border-sky-500/40 text-sky-500'
                                 : 'tp-inset tp-border tp-muted'
-                            }`}
+                              }`}
                           >
                             {tab.label}
                           </button>
@@ -1915,9 +2177,8 @@ export function App() {
                             <button
                               key={inst.symbol}
                               onClick={() => selectSymbolAndOpenChart(inst.symbol)}
-                              className={`w-full py-2 px-2 rounded flex items-center justify-between text-left cursor-pointer ${
-                                isSelected ? 'bg-sky-500/10' : 'hover:bg-slate-500/5'
-                              }`}
+                              className={`w-full py-2 px-2 rounded flex items-center justify-between text-left cursor-pointer ${isSelected ? 'bg-sky-500/10' : 'hover:bg-slate-500/5'
+                                }`}
                             >
                               <div className="min-w-0 pr-2">
                                 <div className="text-xs font-mono font-semibold tp-text truncate">
@@ -1932,13 +2193,12 @@ export function App() {
                                   {formatDisplayPrice(q)}
                                 </div>
                                 <div
-                                  className={`text-[10px] tabular-nums ${
-                                    pct === null || pct === undefined
+                                  className={`text-[10px] tabular-nums ${pct === null || pct === undefined
                                       ? 'text-amber-500'
                                       : pct >= 0
                                         ? 'text-emerald-500'
                                         : 'text-rose-500'
-                                  }`}
+                                    }`}
                                 >
                                   {pct !== null && pct !== undefined
                                     ? `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`
@@ -2013,6 +2273,9 @@ export function App() {
                     showAiBoxes={showAiBoxes}
                     onToggleAiBoxes={onChartToggleAiBoxes}
                     instrument={selectedInstrument}
+                    activeSymbolAlert={activeAlertsBySymbol[selectedSymbol] ?? null}
+                    onSaveSymbolAlert={onChartSaveSymbolAlert}
+                    onClearSymbolAlert={onChartClearSymbolAlert}
                   />
                 </section>
 
@@ -2023,22 +2286,20 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => setRightTab('AI')}
-                        className={`tp-press h-8 rounded-lg text-xs font-semibold cursor-pointer ${
-                          rightTab === 'AI'
+                        className={`tp-press h-8 rounded-lg text-xs font-semibold cursor-pointer ${rightTab === 'AI'
                             ? 'bg-sky-500/15 text-sky-400 border border-sky-500/35 shadow-xs'
                             : 'tp-muted hover:tp-text border border-transparent'
-                        }`}
+                          }`}
                       >
                         AI Analysis
                       </button>
                       <button
                         type="button"
                         onClick={() => setRightTab('BOOK')}
-                        className={`tp-press h-8 rounded-lg text-xs font-semibold cursor-pointer ${
-                          rightTab === 'BOOK'
+                        className={`tp-press h-8 rounded-lg text-xs font-semibold cursor-pointer ${rightTab === 'BOOK'
                             ? 'bg-sky-500/15 text-sky-400 border border-sky-500/35 shadow-xs'
                             : 'tp-muted hover:tp-text border border-transparent'
-                        }`}
+                          }`}
                       >
                         Depth & Specs
                       </button>

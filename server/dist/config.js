@@ -16,6 +16,7 @@ const serverDirEnv = path.join(serverDir, '.env');
 // ==========================================
 // 2. LOAD ENVIRONMENT VARIABLES
 // ==========================================
+const loadedEnvFiles = [];
 function loadEnvFileNonDestructively(filePath) {
     if (!fs.existsSync(filePath))
         return;
@@ -30,16 +31,23 @@ function loadEnvFileNonDestructively(filePath) {
                 process.env[key] = rawValue;
             }
         }
+        if (!loadedEnvFiles.includes(filePath))
+            loadedEnvFiles.push(filePath);
     }
     catch {
         // Fallback to standard dotenv without overriding existing runtime env vars
         dotenv.config({ path: filePath, override: false });
+        if (!loadedEnvFiles.includes(filePath))
+            loadedEnvFiles.push(filePath);
     }
 }
-// Backend .env fills missing runtime variables first; repo-root .env fills any remaining ones.
+// Backend server/.env fills missing runtime variables first; repo-root .env fills any remaining ones.
 loadEnvFileNonDestructively(serverDirEnv);
 loadEnvFileNonDestructively(repoRootEnv);
 loadEnvFileNonDestructively(path.resolve(process.cwd(), '.env'));
+export function getLoadedEnvFiles() {
+    return [...loadedEnvFiles];
+}
 // ==========================================
 // 3. DATA DIRECTORY
 // ==========================================
@@ -150,7 +158,11 @@ const ownerPhones = Array.from(new Set([
     ...extraOwnerPhones,
 ].filter(Boolean)));
 export function stripWrappingQuotes(raw) {
-    const trimmed = (raw || '').trim();
+    let trimmed = (raw || '').trim();
+    // Strip accidental trailing comma when values are copied from JSON lines (including multiline values)
+    if (/^(['"])[\s\S]*\1,$/.test(trimmed)) {
+        trimmed = trimmed.slice(0, -1).trim();
+    }
     if ((trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
         (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)) {
         return trimmed.slice(1, -1).trim();
@@ -180,6 +192,21 @@ export function isValidResendApiKeyFormat(apiKey) {
         return false;
     }
     return cleaned.startsWith('re_');
+}
+export function getLiveTelegramConfig() {
+    const botToken = firstNonEmpty(process.env.TELEGRAM_BOT_TOKEN);
+    const chatId = firstNonEmpty(process.env.TELEGRAM_CHAT_ID);
+    const missing = [];
+    if (!botToken)
+        missing.push('TELEGRAM_BOT_TOKEN');
+    if (!chatId)
+        missing.push('TELEGRAM_CHAT_ID');
+    return {
+        botToken,
+        chatId,
+        configured: missing.length === 0,
+        missing,
+    };
 }
 export function getLiveEmailDeliveryConfig() {
     const rawEmailProvider = firstNonEmpty(process.env.EMAIL_PROVIDER, config.authDelivery.emailProvider).toLowerCase();
@@ -234,6 +261,31 @@ export function getSafeEmailConfigDiagnostics() {
         smtpPassPresent: Boolean(cfg.smtpPass),
         emailFromPresent: Boolean(cfg.emailFrom),
         resendApiKeyPresent: Boolean(cfg.resendApiKey),
+    };
+}
+export function normalizeFirebasePrivateKey(raw) {
+    const unquoted = stripWrappingQuotes(raw);
+    if (!unquoted)
+        return '';
+    return unquoted
+        .replace(/\\\\n/g, '\n')
+        .replace(/\\n/g, '\n')
+        .replace(/\r\n/g, '\n')
+        .trim();
+}
+export function getLiveFirebaseAdminConfig() {
+    const projectId = firstNonEmpty(process.env.FIREBASE_PROJECT_ID, process.env.VITE_FIREBASE_PROJECT_ID, config.firebase.projectId);
+    const clientEmail = firstNonEmpty(process.env.FIREBASE_CLIENT_EMAIL, config.firebase.clientEmail);
+    const rawPrivKey = firstNonEmpty(process.env.FIREBASE_PRIVATE_KEY, config.firebase.privateKey);
+    const privateKey = normalizeFirebasePrivateKey(rawPrivKey);
+    const serviceAccountJson = firstNonEmpty(process.env.FIREBASE_SERVICE_ACCOUNT_JSON, config.firebase.serviceAccountJson);
+    const googleApplicationCredentials = firstNonEmpty(process.env.GOOGLE_APPLICATION_CREDENTIALS, config.firebase.googleApplicationCredentials);
+    return {
+        projectId,
+        clientEmail,
+        privateKey,
+        serviceAccountJson,
+        googleApplicationCredentials,
     };
 }
 // ========================================
@@ -312,9 +364,9 @@ export const config = {
             .replace(/\/.*$/, ''),
         msg91WidgetId: process.env.MSG91_WIDGET_ID?.trim() || '',
         msg91TokenAuth: process.env.MSG91_TOKEN_AUTH?.trim() || '',
-        // Firebase
-        firebaseWebApiKey: process.env.FIREBASE_API_KEY?.trim() || '',
-        firebaseProjectId: process.env.FIREBASE_PROJECT_ID?.trim() || '',
+        // Firebase Phone Authentication (Admin SDK credentials kept strictly on backend)
+        firebaseProjectId: stripWrappingQuotes(process.env.FIREBASE_PROJECT_ID) ||
+            stripWrappingQuotes(process.env.VITE_FIREBASE_PROJECT_ID),
         otpExpirySeconds: Math.max(60, Math.min(1800, Number(process.env.OTP_EXPIRY_SECONDS || 300))),
         otpResendCooldownSeconds: Math.max(15, Math.min(300, Number(process.env.OTP_RESEND_COOLDOWN_SECONDS || 45))),
         otpMaxAttempts: Math.max(3, Math.min(10, Number(process.env.OTP_MAX_ATTEMPTS || 5))),
@@ -346,10 +398,26 @@ export const config = {
         adminEmails,
         ownerPhones,
     },
+    // ========================================
+    // 14. FREE NOTIFICATION & WEB PUSH SETTINGS
+    // ========================================
+    notifications: {
+        vapidPublicKey: stripWrappingQuotes(process.env.VAPID_PUBLIC_KEY),
+        vapidPrivateKey: stripWrappingQuotes(process.env.VAPID_PRIVATE_KEY),
+        vapidSubject: stripWrappingQuotes(process.env.VAPID_SUBJECT) || 'mailto:alerts@tradepilot.local',
+        freeEmailDailyLimit: Math.max(1, Math.min(500, Number(process.env.FREE_EMAIL_DAILY_LIMIT || 90))),
+        userAlertEmailHourlyLimit: Math.max(1, Math.min(100, Number(process.env.USER_ALERT_EMAIL_HOURLY_LIMIT || 20))),
+        telegramConfigured: Boolean(firstNonEmpty(process.env.TELEGRAM_BOT_TOKEN) && firstNonEmpty(process.env.TELEGRAM_CHAT_ID)),
+    },
+    // ========================================
+    // 15. FIREBASE ADMIN SDK CONFIGURATION
+    // ========================================
+    firebase: {
+        projectId: stripWrappingQuotes(process.env.FIREBASE_PROJECT_ID) ||
+            stripWrappingQuotes(process.env.VITE_FIREBASE_PROJECT_ID),
+        clientEmail: stripWrappingQuotes(process.env.FIREBASE_CLIENT_EMAIL),
+        privateKey: normalizeFirebasePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
+        serviceAccountJson: stripWrappingQuotes(process.env.FIREBASE_SERVICE_ACCOUNT_JSON),
+        googleApplicationCredentials: stripWrappingQuotes(process.env.GOOGLE_APPLICATION_CREDENTIALS),
+    },
 };
-export function isWebsiteOtpPreviewEnabled() {
-    const isProdRuntime = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
-    if (isProdRuntime)
-        return false;
-    return stripWrappingQuotes(process.env.WEBSITE_OTP_PREVIEW).toLowerCase() !== 'false';
-}

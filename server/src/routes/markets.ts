@@ -228,16 +228,16 @@ marketsRouter.post(
     return;
   }
 
-  // Fetch maximum reliable historical OHLCV window covering the most recent 6-10 months (300 days)
+  // Fetch the previous 6 months of historical data plus warm-up bars for EMA 200
   const nowSec = Math.floor(Date.now() / 1000);
-  const tenMonthsStartSec = nowSec - 300 * 86400;
+  const sixMonthsWarmupStartSec = nowSec - 220 * 86400;
   const candles = await getCandlesForSymbol(
     inst.symbol,
     tfParsed.data as Timeframe,
     50000,
     userId,
     {
-      startTimeSec: tenMonthsStartSec,
+      startTimeSec: sixMonthsWarmupStartSec,
       endTimeSec: nowSec,
       rangePreset: '1Y',
       forceFresh: true,

@@ -19,6 +19,12 @@ import {
   validateSmtpSender,
   verifyEmailProviderOnStartup,
 } from './authService.js';
+import {
+  getFirebaseAdminConfigStatus,
+  initializeFirebaseAdminOnStartup,
+  resetFirebaseAdminForTests,
+  setFirebaseTokenVerifierForTests,
+} from './firebaseAdminService.js';
 import { isVerifiedOwnerAccount } from './ownerIdentity.js';
 import {
   AnalysisQuotaError,
@@ -35,8 +41,8 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
   const createdMobiles: string[] = [];
 
   const deliveredEmails: Array<{ to: string; otp: string; from: string; host: string; port: number }> = [];
-  const deliveredSms: Array<{ mobile: string; otp: string; url: string }> = [];
   const testIp = `198.51.100.${Math.floor(20 + Math.random() * 200)}`;
+  const validFirebaseTokens = new Map<string, { uid: string; phone: string; authTime?: number; errCode?: string }>();
 
   async function req(
     method: string,
@@ -106,6 +112,7 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
 
   after(async () => {
     setOtpTestTransportForTests(null);
+    setFirebaseTokenVerifierForTests(null);
     resetEmailStartupStatusForTests();
     for (const uid of createdUserIds) {
       db.prepare('DELETE FROM ai_analysis_credits_log WHERE user_id = ?').run(uid);
@@ -120,42 +127,52 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
     }
     for (const mobile of createdMobiles) {
       db.prepare('DELETE FROM otp_challenges WHERE identifier = ?').run(mobile.toLowerCase());
+      db.prepare('DELETE FROM consumed_firebase_tokens WHERE phone_number = ?').run(mobile);
     }
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
-  it('rejects SMS and Gmail OTP sends honestly with 503 when credentials are missing instead of pretending OTP was sent', async () => {
+  it('rejects Firebase Phone and Gmail OTP sends honestly with 503 when credentials are missing and confirms dev OTP bypass is removed', async () => {
     setOtpTestTransportForTests(null);
+    setFirebaseTokenVerifierForTests(null);
     const prevEnv = {
-      WEBSITE_OTP_PREVIEW: process.env.WEBSITE_OTP_PREVIEW,
       EMAIL_PROVIDER: process.env.EMAIL_PROVIDER,
       SMTP_USER: process.env.SMTP_USER,
       SMTP_PASS: process.env.SMTP_PASS,
       SMTP_PASSWORD: process.env.SMTP_PASSWORD,
       EMAIL_FROM: process.env.EMAIL_FROM,
-      SMS_PROVIDER: process.env.SMS_PROVIDER,
-      MSG91_TEMPLATE_ID: process.env.MSG91_TEMPLATE_ID,
+      FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
+      FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
+      FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
+      FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
     };
     const prevCfg = { ...config.authDelivery };
+    const prevFirebase = { ...config.firebase };
 
     try {
-      process.env.WEBSITE_OTP_PREVIEW = 'false';
       process.env.EMAIL_PROVIDER = 'smtp';
       process.env.SMTP_USER = '';
       process.env.SMTP_PASS = '';
       process.env.SMTP_PASSWORD = '';
       process.env.EMAIL_FROM = '';
+      process.env.FIREBASE_PROJECT_ID = '';
+      process.env.FIREBASE_CLIENT_EMAIL = '';
+      process.env.FIREBASE_PRIVATE_KEY = '';
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
       config.authDelivery.smtpUser = '';
       config.authDelivery.smtpPass = '';
       config.authDelivery.emailFrom = '';
-      config.authDelivery.msg91TemplateId = '';
+      config.firebase.projectId = '';
+      config.firebase.clientEmail = '';
+      config.firebase.privateKey = '';
+      config.firebase.serviceAccountJson = '';
 
-      const removedGmailOtpLogin = await req('POST', '/api/auth/email/login/send-otp', {
-        body: { email: 'patelprince83201@gmail.com' },
+      const removedDevReveal = await req('POST', '/api/auth/in-app-otp/reveal', {
+        body: { challengeId: crypto.randomUUID() },
       });
-      assert.equal(removedGmailOtpLogin.status, 404);
+      assert.equal(removedDevReveal.status, 404);
 
       const emailFail = await req('POST', '/api/auth/email/send-otp', {
         body: { email: 'patelprince83201@gmail.com' },
@@ -168,12 +185,18 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
         body: { mobile: '8320160474', countryCode: '+91', purpose: 'LOGIN_MOBILE' },
       });
       assert.equal(smsFail.status, 503);
-      assert.match(smsFail.data.error, /SMS OTP/i);
+      assert.match(smsFail.data.error, /Firebase/i);
       assert.equal(smsFail.data.otp, undefined);
 
+      // Manual numeric OTP bypass without Firebase ID token must always be rejected
+      const manualOtpBypass = await req('POST', '/api/auth/mobile/verify-otp', {
+        body: { mobile: '8320160474', countryCode: '+91', otp: '123456', purpose: 'LOGIN_MOBILE' },
+      });
+      assert.equal(manualOtpBypass.status, 400);
+
       const caps = getAuthCapabilities();
-      assert.equal(caps.demoOtpPreviewEnabled, false);
       assert.equal(caps.smsOtpEnabled, false);
+      assert.equal(caps.smsProviderActive, 'none');
 
       // Verify valid Gmail SMTP config passes startup verification without live external network
       setOtpTestTransportForTests({ smtpSend: async () => {} });
@@ -189,15 +212,17 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
       assert.equal(startup.status, 'verified');
     } finally {
       setOtpTestTransportForTests(null);
+      setFirebaseTokenVerifierForTests(null);
       for (const [key, val] of Object.entries(prevEnv)) {
         if (val === undefined) delete process.env[key];
         else process.env[key] = val;
       }
       Object.assign(config.authDelivery, prevCfg);
+      Object.assign(config.firebase, prevFirebase);
     }
   });
 
-  it('CASES 1-10: Owner Gmail + OTP & Phone + OTP link to ONE ADMIN account (100+ unrestricted runs), while other Gmail/Phone get USER (10 free credits + 402 paywall)', async () => {
+  it('CASES 1-10: Owner Gmail + Firebase Phone OTP link to ONE ADMIN account (100+ unrestricted runs), while other Gmail/Phone get USER (10 free credits + 402 paywall)', async () => {
     assert.equal(config.security.adminEmail, 'patelprince83201@gmail.com');
     assert.equal(config.security.ownerAdminPhone, '+918320160474');
     assert.equal(OTP_EXPIRY_SECONDS, 300);
@@ -221,10 +246,25 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
           port: mail.port,
         });
       },
-      msg91SmsSend: async (sms) => {
-        deliveredSms.push({ mobile: sms.mobile, otp: sms.otp, url: sms.url });
-        return { ok: true, status: 200, body: { type: 'success', message: 'OTP sent' } };
-      },
+    });
+    setFirebaseTokenVerifierForTests(async (idToken) => {
+      const entry = validFirebaseTokens.get(idToken);
+      if (!entry) {
+        const err = new Error('Invalid Firebase token') as Error & { code?: string };
+        err.code = 'auth/argument-error';
+        throw err;
+      }
+      if (entry.errCode) {
+        const err = new Error('Token error') as Error & { code?: string };
+        err.code = entry.errCode;
+        throw err;
+      }
+      return {
+        uid: entry.uid,
+        phone_number: entry.phone,
+        auth_time: entry.authTime ?? Math.floor(Date.now() / 1000),
+        firebase: { sign_in_provider: 'phone' },
+      };
     });
 
     const prevEmails = [...config.security.adminEmails];
@@ -254,7 +294,7 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
       });
       assert.equal(ownerSendEmail.status, 201);
       assert.equal(ownerSendEmail.data.otp, undefined);
-      assert.equal(ownerSendEmail.data.devOtpPreview, undefined);
+      assert.equal(ownerSendEmail.data.previewMode, undefined);
       const emailOtp1 = deliveredEmails.filter((e) => e.to === ownerTestEmail).pop()!.otp;
 
       const ownerVerifyEmail = await req('POST', '/api/auth/email/activate', {
@@ -274,22 +314,32 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
       assert.equal(ownerPwLogin.data.user.id, singleAdminId);
       assert.equal(ownerPwLogin.data.user.role, 'admin');
 
-      // CASE 2 & CASE 5: Owner Phone (10 digits) + correct SMS OTP -> SAME ADMIN account (linked, not duplicate)
+      // CASE 2 & CASE 5: Owner Phone (10 digits) + Firebase ID token -> SAME ADMIN account (linked, not duplicate)
       const ownerSendPhone = await req('POST', '/api/auth/mobile/send-otp', {
         body: { mobile: ownerTestPhoneLocal, countryCode: '+91', purpose: 'LOGIN_MOBILE' },
       });
       assert.equal(ownerSendPhone.status, 200);
+      assert.equal(ownerSendPhone.data.provider, 'firebase');
       assert.equal(ownerSendPhone.data.otp, undefined);
-      assert.equal(ownerSendPhone.data.devOtpPreview, undefined);
-      const phoneOtp = deliveredSms
-        .filter((s) => s.mobile === ownerTestPhoneE164.replace(/^\+/, ''))
-        .pop()!.otp;
+      assert.equal(ownerSendPhone.data.previewMode, undefined);
+
+      // Cooldown rate limit blocks immediate duplicate send-otp
+      const cooldownBlocked = await req('POST', '/api/auth/mobile/send-otp', {
+        body: { mobile: ownerTestPhoneLocal, countryCode: '+91', purpose: 'LOGIN_MOBILE' },
+      });
+      assert.equal(cooldownBlocked.status, 429);
+
+      const ownerFbToken = `fb-id-token-owner-${crypto.randomUUID()}`;
+      validFirebaseTokens.set(ownerFbToken, {
+        uid: `fb-uid-owner-${crypto.randomUUID().slice(0, 8)}`,
+        phone: ownerTestPhoneE164,
+      });
 
       const ownerVerifyPhone = await req('POST', '/api/auth/mobile/verify-otp', {
         body: {
           mobile: ownerTestPhoneLocal,
           countryCode: '+91',
-          otp: phoneOtp,
+          idToken: ownerFbToken,
           purpose: 'LOGIN_MOBILE',
         },
       });
@@ -299,6 +349,18 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
       assert.equal(ownerVerifyPhone.data.user.emailVerified, true);
       assert.equal(ownerVerifyPhone.data.user.mobileVerified, true);
       assert.equal(ownerVerifyPhone.data.user.mobile, ownerTestPhoneE164);
+
+      // Replay of the same Firebase ID token MUST be rejected
+      const replayAttempt = await req('POST', '/api/auth/mobile/verify-otp', {
+        body: {
+          mobile: ownerTestPhoneLocal,
+          countryCode: '+91',
+          idToken: ownerFbToken,
+          purpose: 'LOGIN_MOBILE',
+        },
+      });
+      assert.equal(replayAttempt.status, 401);
+      assert.equal(replayAttempt.data.code, 'FIREBASE_TOKEN_REUSED');
 
       const adminAccountCount = db
         .prepare('SELECT COUNT(*) as cnt FROM users WHERE email = ? OR mobile = ?')
@@ -382,7 +444,7 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
         'user'
       );
 
-      // CASE 4: Any other phone + correct SMS OTP -> USER (never ADMIN)
+      // CASE 4: Any other phone + Firebase ID token -> USER (never ADMIN) + rejects mismatch & expired tokens
       const otherPhoneLocal = `7${String(Math.floor(100000000 + Math.random() * 899999999))}`;
       const otherPhoneE164 = `+91${otherPhoneLocal}`;
       createdMobiles.push(otherPhoneE164);
@@ -391,15 +453,54 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
         body: { mobile: otherPhoneLocal, countryCode: '+91', purpose: 'LOGIN_MOBILE' },
       });
       assert.equal(otherSmsSend.status, 200);
-      const otherSmsOtp = deliveredSms
-        .filter((s) => s.mobile === otherPhoneE164.replace(/^\+/, ''))
-        .pop()!.otp;
+      assert.equal(otherSmsSend.data.provider, 'firebase');
+
+      // Mismatched phone token rejected with 403
+      const mismatchToken = `fb-id-token-mismatch-${crypto.randomUUID()}`;
+      validFirebaseTokens.set(mismatchToken, {
+        uid: `fb-uid-other-${crypto.randomUUID().slice(0, 8)}`,
+        phone: '+919999988888',
+      });
+      const mismatchVerify = await req('POST', '/api/auth/mobile/verify-otp', {
+        body: {
+          mobile: otherPhoneLocal,
+          countryCode: '+91',
+          idToken: mismatchToken,
+          purpose: 'LOGIN_MOBILE',
+        },
+      });
+      assert.equal(mismatchVerify.status, 403);
+      assert.equal(mismatchVerify.data.code, 'FIREBASE_PHONE_MISMATCH');
+
+      // Expired Firebase token rejected with 401
+      const expiredToken = `fb-id-token-expired-${crypto.randomUUID()}`;
+      validFirebaseTokens.set(expiredToken, {
+        uid: `fb-uid-exp-${crypto.randomUUID().slice(0, 8)}`,
+        phone: otherPhoneE164,
+        errCode: 'auth/id-token-expired',
+      });
+      const expiredVerify = await req('POST', '/api/auth/mobile/verify-otp', {
+        body: {
+          mobile: otherPhoneLocal,
+          countryCode: '+91',
+          idToken: expiredToken,
+          purpose: 'LOGIN_MOBILE',
+        },
+      });
+      assert.equal(expiredVerify.status, 401);
+      assert.equal(expiredVerify.data.code, 'FIREBASE_TOKEN_EXPIRED');
+
+      const otherFbToken = `fb-id-token-user-${crypto.randomUUID()}`;
+      validFirebaseTokens.set(otherFbToken, {
+        uid: `fb-uid-user-${crypto.randomUUID().slice(0, 8)}`,
+        phone: otherPhoneE164,
+      });
 
       const otherSmsVerify = await req('POST', '/api/auth/mobile/verify-otp', {
         body: {
           mobile: otherPhoneLocal,
           countryCode: '+91',
-          otp: otherSmsOtp,
+          idToken: otherFbToken,
           purpose: 'LOGIN_MOBILE',
           role: 'admin', // forged frontend role ignored
         },
@@ -477,225 +578,129 @@ describe('Owner Admin Auth (Gmail SMTP + SMS OTP), Single Account Linking & 10-C
     assert.equal(newLogin.status, 200);
   });
 
-  it('WEBSITE OTP PREVIEW MODE: displays OTP only inside TradePilot session cookie (disabled in production), creates consolidated ADMIN for owner & 10-credit USER for others', async () => {
-    setOtpTestTransportForTests(null);
-    const prevPreview = process.env.WEBSITE_OTP_PREVIEW;
-    const prevNodeEnv = process.env.NODE_ENV;
-    const prevEmails = [...config.security.adminEmails];
-    const prevPhones = [...config.security.ownerPhones];
+  it('verifies Firebase Phone REGISTRATION flow (unregistered mobile -> verify-otp -> complete-register) and rejects dev OTP preview', async () => {
+    setFirebaseTokenVerifierForTests(async (idToken) => ({
+      uid: `fb-uid-reg-${idToken.slice(-6)}`,
+      phone_number: validFirebaseTokens.get(idToken)?.phone || '',
+      auth_time: Math.floor(Date.now() / 1000),
+      firebase: { sign_in_provider: 'phone' },
+    }));
 
-    function getCookie(headers: Headers, name: string): string | null {
-      const setCookies =
-        typeof (headers as { getSetCookie?: () => string[] }).getSetCookie === 'function'
-          ? (headers as { getSetCookie: () => string[] }).getSetCookie()
-          : [headers.get('set-cookie') || ''].filter(Boolean);
-      for (const h of setCookies) {
-        const kv = h.split(';')[0]?.trim();
-        if (kv?.startsWith(`${name}=`)) return kv;
-      }
-      return null;
-    }
+    const regPhoneLocal = `9${String(Math.floor(100000000 + Math.random() * 899999999))}`;
+    const regPhoneE164 = `+91${regPhoneLocal}`;
+    createdMobiles.push(regPhoneE164);
 
-    const ownerPreviewEmail = `preview.owner.${crypto.randomUUID().slice(0, 6)}@gmail.com`;
-    const ownerPreviewPhoneLocal = `9${String(Math.floor(100000000 + Math.random() * 899999999))}`;
-    const ownerPreviewPhone = `+91${ownerPreviewPhoneLocal}`;
-    const normalPreviewEmail = `preview.user.${crypto.randomUUID().slice(0, 6)}@gmail.com`;
-    const normalPreviewPhoneLocal = `8${String(Math.floor(100000000 + Math.random() * 899999999))}`;
-    const normalPreviewPhone = `+91${normalPreviewPhoneLocal}`;
-    createdEmails.push(ownerPreviewEmail, normalPreviewEmail);
-    createdMobiles.push(ownerPreviewPhone, normalPreviewPhone);
+    const sendRes = await req('POST', '/api/auth/mobile/send-otp', {
+      body: { mobile: regPhoneLocal, countryCode: '+91', purpose: 'REGISTER_MOBILE' },
+    });
+    assert.equal(sendRes.status, 200);
+    assert.equal(sendRes.data.provider, 'firebase');
+    assert.equal(sendRes.data.previewMode, undefined);
+
+    const regToken = `fb-reg-token-${crypto.randomUUID()}`;
+    validFirebaseTokens.set(regToken, { uid: `fb-reg-uid-${crypto.randomUUID()}`, phone: regPhoneE164 });
+
+    const verRes = await req('POST', '/api/auth/mobile/verify-otp', {
+      body: { mobile: regPhoneLocal, countryCode: '+91', idToken: regToken, purpose: 'REGISTER_MOBILE' },
+    });
+    assert.equal(verRes.status, 200);
+    assert.ok(verRes.data.verificationToken);
+
+    const compRes = await req('POST', '/api/auth/mobile/complete-register', {
+      body: { verificationToken: verRes.data.verificationToken, name: 'Firebase Registered User' },
+    });
+    assert.equal(compRes.status, 201);
+    assert.equal(compRes.data.user.role, 'user');
+    assert.equal(compRes.data.user.mobile, regPhoneE164);
+    assert.equal(compRes.data.user.mobileVerified, true);
+    createdUserIds.push(compRes.data.user.id);
+
+    // Confirm protected API route works with issued JWT
+    const meRes = await req('GET', '/api/auth/me', { token: compRes.data.token });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.data.user.id, compRes.data.user.id);
+  });
+
+  it('initializes Firebase Admin SDK cleanly from quoted discrete vars or FIREBASE_SERVICE_ACCOUNT_JSON, detects private_key_id mistakes safely, and never leaks secrets', () => {
+    setFirebaseTokenVerifierForTests(null);
+    resetFirebaseAdminForTests();
+    const { privateKey: ephemPem } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+
+    const prevEnv = {
+      FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
+      FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
+      FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
+      FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+    };
+    const prevCfg = { ...config.firebase };
 
     try {
-      // Production separation guard: reveal endpoint must be strictly blocked in NODE_ENV=production
-      process.env.NODE_ENV = 'production';
-      const prodReveal = await req('POST', '/api/auth/in-app-otp/reveal', {
-        body: { challengeId: crypto.randomUUID() },
-      });
-      assert.equal(prodReveal.status, 403);
-      assert.equal(prodReveal.data.code, 'PREVIEW_DISABLED_IN_PRODUCTION');
+      // 1. Detect accidental 40-char private_key_id instead of PEM private_key
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+      process.env.FIREBASE_PROJECT_ID = '"tradepilot-ai-test"';
+      process.env.FIREBASE_CLIENT_EMAIL = '"firebase-adminsdk-test@tradepilot-ai-test.iam.gserviceaccount.com"';
+      process.env.FIREBASE_PRIVATE_KEY = `"${'a'.repeat(40)}"`;
+      config.firebase.serviceAccountJson = '';
 
-      // Enable dev/testing Website OTP Preview mode
-      process.env.NODE_ENV = prevNodeEnv || 'test';
-      process.env.WEBSITE_OTP_PREVIEW = 'true';
-      config.security.adminEmails.length = 0;
-      config.security.adminEmails.push(ownerPreviewEmail);
-      config.security.ownerPhones.length = 0;
-      config.security.ownerPhones.push(ownerPreviewPhone);
+      const badKeyDiag = initializeFirebaseAdminOnStartup();
+      assert.equal(badKeyDiag.initialized, false);
+      assert.equal(badKeyDiag.status, 'invalid_config');
+      assert.match(badKeyDiag.detail, /private_key_id/i);
+      assert.equal(badKeyDiag.detail.includes('a'.repeat(20)), false);
 
-      const caps = getAuthCapabilities();
-      assert.equal(caps.websiteOtpPreviewEnabled, true);
-      assert.equal(caps.smsOtpEnabled, true);
+      // 2. Quoted discrete env vars + escaped \\n newlines succeed without duplicate-app crash
+      process.env.FIREBASE_PRIVATE_KEY = `"${ephemPem.replace(/\n/g, '\\n')}"`;
+      resetFirebaseAdminForTests();
+      const firstInit = initializeFirebaseAdminOnStartup();
+      const secondInit = initializeFirebaseAdminOnStartup();
+      assert.equal(firstInit.initialized, true);
+      assert.equal(firstInit.projectId, 'tradepilot-ai-test');
+      assert.equal(firstInit.source, 'env_vars');
+      assert.equal(secondInit.initialized, true);
+      assert.equal(firstInit.detail.includes('BEGIN PRIVATE KEY'), false);
 
-      // 1. Owner Gmail registration via Website Preview OTP -> ADMIN
-      const ownerPw = 'PreviewOwner#2026!';
-      const ownerReg = await req('POST', '/api/auth/email/register', {
-        body: { name: 'Preview Owner', email: ownerPreviewEmail, password: ownerPw, confirmPassword: ownerPw },
-      });
-      assert.equal(ownerReg.status, 201);
-      assert.equal(ownerReg.data.previewMode, true);
-      assert.equal(ownerReg.data.deliveryMode, 'WEBSITE_PREVIEW');
-      assert.equal(ownerReg.data.otp, undefined);
-      assert.ok(ownerReg.data.challengeId);
-      const c1 = getCookie(ownerReg.headers, 'tp_inapp_otp')!;
-      assert.ok(c1);
+      // 2b. Quoted multiline PEM with trailing JSON comma also normalizes cleanly
+      process.env.FIREBASE_PROJECT_ID = '"tradepilot-multiline-test",';
+      process.env.FIREBASE_PRIVATE_KEY = `"${ephemPem}",`;
+      resetFirebaseAdminForTests();
+      const multiInit = initializeFirebaseAdminOnStartup();
+      assert.equal(multiInit.initialized, true);
+      assert.equal(multiInit.projectId, 'tradepilot-multiline-test');
 
-      // Unauthorized reveal without cookie blocked with 401
-      const noCookieRev = await req('POST', '/api/auth/in-app-otp/reveal', {
-        body: { challengeId: ownerReg.data.challengeId },
+      // 3. FIREBASE_SERVICE_ACCOUNT_JSON (quoted single-line JSON with escaped \\n)
+      process.env.FIREBASE_PROJECT_ID = '';
+      process.env.FIREBASE_CLIENT_EMAIL = '';
+      process.env.FIREBASE_PRIVATE_KEY = '';
+      config.firebase.projectId = '';
+      config.firebase.clientEmail = '';
+      config.firebase.privateKey = '';
+      const jsonStr = JSON.stringify({
+        type: 'service_account',
+        project_id: 'tradepilot-json-test',
+        client_email: 'firebase-adminsdk-json@tradepilot-json-test.iam.gserviceaccount.com',
+        private_key: ephemPem,
       });
-      assert.equal(noCookieRev.status, 401);
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = `'${jsonStr}'`;
+      resetFirebaseAdminForTests();
 
-      // Authorized reveal with cookie returns 6-digit OTP
-      const rev1 = await req('POST', '/api/auth/in-app-otp/reveal', {
-        cookie: c1,
-        body: { challengeId: ownerReg.data.challengeId },
-      });
-      assert.equal(rev1.status, 200);
-      assert.match(rev1.data.otp, /^\d{6}$/);
-
-      const ownerAct = await req('POST', '/api/auth/email/activate', {
-        body: { email: ownerPreviewEmail, otp: rev1.data.otp },
-      });
-      assert.equal(ownerAct.status, 200);
-      assert.equal(ownerAct.data.user.role, 'admin');
-      const ownerId = ownerAct.data.user.id as string;
-      createdUserIds.push(ownerId);
-
-      // 2. Owner Phone registration via Website Preview OTP -> links to SAME ADMIN account!
-      const ownerSmsSend = await req('POST', '/api/auth/mobile/send-otp', {
-        body: { mobile: ownerPreviewPhoneLocal, countryCode: '+91', purpose: 'REGISTER_MOBILE' },
-      });
-      assert.equal(ownerSmsSend.status, 200);
-      assert.equal(ownerSmsSend.data.previewMode, true);
-      assert.equal(ownerSmsSend.data.otp, undefined);
-      const c2 = getCookie(ownerSmsSend.headers, 'tp_inapp_otp')!;
-      const rev2 = await req('POST', '/api/auth/in-app-otp/reveal', {
-        cookie: c2,
-        body: { challengeId: ownerSmsSend.data.challengeId },
-      });
-      assert.equal(rev2.status, 200);
-
-      const ownerSmsVer = await req('POST', '/api/auth/mobile/verify-otp', {
-        body: { mobile: ownerPreviewPhoneLocal, countryCode: '+91', otp: rev2.data.otp, purpose: 'REGISTER_MOBILE' },
-      });
-      assert.equal(ownerSmsVer.status, 200);
-      const ownerMobComp = await req('POST', '/api/auth/mobile/complete-register', {
-        body: { verificationToken: ownerSmsVer.data.verificationToken, name: 'Owner Mobile' },
-      });
-      assert.equal(ownerMobComp.status, 201);
-      assert.equal(ownerMobComp.data.user.id, ownerId);
-      assert.equal(ownerMobComp.data.user.role, 'admin');
-      assert.equal(ownerMobComp.data.user.mobile, ownerPreviewPhone);
-
-      const countOwner = db
-        .prepare('SELECT COUNT(*) as cnt FROM users WHERE email = ? OR mobile = ?')
-        .get(ownerPreviewEmail, ownerPreviewPhone) as { cnt: number };
-      assert.equal(countOwner.cnt, 1);
-
-      // Admin unlimited analysis check (100+ runs) & permanent role retention across logout + Gmail/Phone re-logins
-      for (let i = 0; i < 105; i++) {
-        const r = await req('POST', '/api/test-ai-gate', {
-          token: ownerMobComp.data.token,
-          body: { requestId: `preview-admin-${i}` },
-        });
-        assert.equal(r.status, 200);
-        assert.equal(r.data.chargeType, 'ADMIN_UNLIMITED');
-      }
-
-      // Logout -> re-login via Admin Gmail + password -> permanent ADMIN on SAME account
-      await req('POST', '/api/auth/logout', { token: ownerMobComp.data.token });
-      const adminReloginEmail = await req('POST', '/api/auth/login', {
-        body: { email: ownerPreviewEmail, password: ownerPw },
-      });
-      assert.equal(adminReloginEmail.status, 200);
-      assert.equal(adminReloginEmail.data.user.id, ownerId);
-      assert.equal(adminReloginEmail.data.user.role, 'admin');
-
-      // Logout -> re-login via Admin Phone OTP -> permanent ADMIN on SAME account
-      await req('POST', '/api/auth/logout', { token: adminReloginEmail.data.token });
-      db.prepare('UPDATE otp_challenges SET last_sent_at = ? WHERE identifier = ?').run(
-        new Date(Date.now() - 60_000).toISOString(),
-        ownerPreviewPhone.toLowerCase()
-      );
-      const adminSmsLoginSend = await req('POST', '/api/auth/mobile/send-otp', {
-        body: { mobile: ownerPreviewPhoneLocal, countryCode: '+91', purpose: 'LOGIN_MOBILE' },
-      });
-      assert.equal(adminSmsLoginSend.status, 200);
-      const c2Login = getCookie(adminSmsLoginSend.headers, 'tp_inapp_otp')!;
-      const rev2Login = await req('POST', '/api/auth/in-app-otp/reveal', {
-        cookie: c2Login,
-        body: { challengeId: adminSmsLoginSend.data.challengeId },
-      });
-      const adminSmsLoginVer = await req('POST', '/api/auth/mobile/verify-otp', {
-        body: { mobile: ownerPreviewPhoneLocal, countryCode: '+91', otp: rev2Login.data.otp, purpose: 'LOGIN_MOBILE' },
-      });
-      assert.equal(adminSmsLoginVer.status, 200);
-      assert.equal(adminSmsLoginVer.data.user.id, ownerId);
-      assert.equal(adminSmsLoginVer.data.user.role, 'admin');
-
-      // 3. Other Gmail registration via Website Preview -> USER with 10 free analyses & no ADMIN access
-      const otherReg = await req('POST', '/api/auth/email/register', {
-        body: { name: 'Other User', email: normalPreviewEmail, password: ownerPw, confirmPassword: ownerPw },
-      });
-      assert.equal(otherReg.status, 201);
-      const c3 = getCookie(otherReg.headers, 'tp_inapp_otp')!;
-      const rev3 = await req('POST', '/api/auth/in-app-otp/reveal', {
-        cookie: c3,
-        body: { challengeId: otherReg.data.challengeId },
-      });
-      const otherAct = await req('POST', '/api/auth/email/activate', {
-        body: { email: normalPreviewEmail, otp: rev3.data.otp },
-      });
-      assert.equal(otherAct.status, 200);
-      assert.equal(otherAct.data.user.role, 'user');
-      createdUserIds.push(otherAct.data.user.id);
-
-      for (let i = 0; i < 10; i++) {
-        const okRun = await req('POST', '/api/test-ai-gate', {
-          token: otherAct.data.token,
-          body: { requestId: `preview-user-${i}` },
-        });
-        assert.equal(okRun.status, 200);
-        assert.equal(okRun.data.chargeType, 'FREE_LIFETIME_CREDIT');
-      }
-      const paywall = await req('POST', '/api/test-ai-gate', {
-        token: otherAct.data.token,
-        body: { requestId: 'preview-user-11' },
-      });
-      assert.equal(paywall.status, 402);
-
-      const deniedAdmin = await req('GET', '/api/admin/overview', { token: otherAct.data.token });
-      assert.equal(deniedAdmin.status, 403);
-
-      // 4. Other Phone registration via Website Preview -> USER
-      const otherSms = await req('POST', '/api/auth/mobile/send-otp', {
-        body: { mobile: normalPreviewPhoneLocal, countryCode: '+91', purpose: 'REGISTER_MOBILE' },
-      });
-      assert.equal(otherSms.status, 200);
-      const c4 = getCookie(otherSms.headers, 'tp_inapp_otp')!;
-      const rev4 = await req('POST', '/api/auth/in-app-otp/reveal', {
-        cookie: c4,
-        body: { challengeId: otherSms.data.challengeId },
-      });
-      const otherSmsVer = await req('POST', '/api/auth/mobile/verify-otp', {
-        body: { mobile: normalPreviewPhoneLocal, countryCode: '+91', otp: rev4.data.otp, purpose: 'REGISTER_MOBILE' },
-      });
-      const otherMobComp = await req('POST', '/api/auth/mobile/complete-register', {
-        body: { verificationToken: otherSmsVer.data.verificationToken, name: 'Other Mobile' },
-      });
-      assert.equal(otherMobComp.status, 201);
-      assert.equal(otherMobComp.data.user.role, 'user');
-      assert.notEqual(otherMobComp.data.user.id, ownerId);
-      createdUserIds.push(otherMobComp.data.user.id);
+      const jsonInit = initializeFirebaseAdminOnStartup();
+      assert.equal(jsonInit.initialized, true);
+      assert.equal(jsonInit.projectId, 'tradepilot-json-test');
+      assert.equal(jsonInit.source, 'service_account_json');
+      assert.equal(getFirebaseAdminConfigStatus().configured, true);
+      assert.equal(jsonInit.detail.includes('BEGIN PRIVATE KEY'), false);
+      assert.equal(jsonInit.detail.includes('firebase-adminsdk-json@'), false);
     } finally {
-      if (prevPreview === undefined) delete process.env.WEBSITE_OTP_PREVIEW;
-      else process.env.WEBSITE_OTP_PREVIEW = prevPreview;
-      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = prevNodeEnv;
-      config.security.adminEmails.length = 0;
-      config.security.adminEmails.push(...prevEmails);
-      config.security.ownerPhones.length = 0;
-      config.security.ownerPhones.push(...prevPhones);
+      resetFirebaseAdminForTests();
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      Object.assign(config.firebase, prevCfg);
     }
   });
 });

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Activity,
+  Bell,
   ChevronLeft,
   Eye,
   EyeOff,
@@ -32,6 +33,9 @@ interface ChartToolbarProps {
   onLoadOlderHistory?: (beforeTimeSec: number) => Promise<void>;
   indicatorConfigs: IndicatorConfig[];
   onOpenIndicators: () => void;
+  alertSelectMode?: boolean;
+  hasActiveAlert?: boolean;
+  onToggleAlertSelectMode?: () => void;
   aiAnalysis?: AiAnalysisResult | null;
   aiDrawingsActive?: boolean;
   showAiLevels?: boolean;
@@ -95,6 +99,9 @@ export function ChartToolbar({
   onLoadOlderHistory,
   indicatorConfigs,
   onOpenIndicators,
+  alertSelectMode = false,
+  hasActiveAlert = false,
+  onToggleAlertSelectMode,
   aiAnalysis = null,
   aiDrawingsActive = true,
   showAiLevels = true,
@@ -246,6 +253,39 @@ export function ChartToolbar({
           <Activity className="w-3.5 h-3.5" />
           Indicators{indicatorConfigs.length > 0 ? ` (${indicatorConfigs.length})` : ''}
         </button>
+
+        {/* Interactive Price Alert Button (right beside Indicators) */}
+        {onToggleAlertSelectMode && (
+          <button
+            type="button"
+            data-testid="chart-toolbar-alert-btn"
+            onClick={onToggleAlertSelectMode}
+            title={
+              alertSelectMode
+                ? 'Click chart to pick an alert price (or click again to cancel)'
+                : hasActiveAlert
+                  ? 'Click to select a new price alert level (replaces active alert on confirm)'
+                  : 'Place an interactive price alert on the chart'
+            }
+            aria-pressed={alertSelectMode}
+            className={`tp-press h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md border font-medium text-[11px] cursor-pointer transition-colors ${
+              alertSelectMode
+                ? 'border-amber-400 bg-amber-400 text-slate-950 font-semibold shadow-sm'
+                : hasActiveAlert
+                  ? 'border-amber-500/50 bg-amber-500/16 text-amber-400 hover:bg-amber-500/26'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            Alert
+            {hasActiveAlert && !alertSelectMode && (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-amber-400"
+                aria-label="Active alert set"
+              />
+            )}
+          </button>
+        )}
 
         {/* Separate AI Drawings Visibility Controls */}
         {!activeFullscreen && hasValidAiSetup && (

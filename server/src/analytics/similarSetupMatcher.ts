@@ -23,6 +23,8 @@ export type CausalBosSignal =
   | 'BEARISH_CHOCH'
   | 'NONE';
 
+export type CausalLiquiditySweep = 'BULLISH_SWEEP' | 'BEARISH_SWEEP' | 'NONE';
+
 export interface SetupFingerprint {
   barIndex: number;
   time: number;
@@ -43,6 +45,7 @@ export interface SetupFingerprint {
   candleBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   setupRegime?: CausalSetupRegime;
   bosSignal?: CausalBosSignal;
+  liquiditySweep?: CausalLiquiditySweep;
   patternTag?: string;
 }
 
@@ -83,6 +86,9 @@ export interface DirectionalHistoricalLevelStats {
   tp1HitRatePct: number | null;
   tp2HitRatePct: number | null;
   slHitRatePct: number | null;
+  avgProfitPct: number | null;
+  avgLossPct: number | null;
+  expectancyPct: number | null;
   medianMfeAtr: number;
   medianMaeAtr: number;
   medianMfePct: number;
@@ -114,6 +120,7 @@ export interface HistoricalSimilarSetupAnalysis {
   averageSimilarityScore: number | null;
   detectedCurrentRegime: CausalSetupRegime;
   detectedCurrentBos: CausalBosSignal;
+  detectedCurrentSweep?: CausalLiquiditySweep;
   currentPatternTag: string;
   lookbackDaysScanned?: number;
   strategyVersion?: string;
@@ -182,6 +189,23 @@ function causalTrendAndBos(
   }
 
   return { trendStructure, bosSignal };
+}
+
+function detectCausalLiquiditySweep(bars: OhlcvBar[], idx: number): CausalLiquiditySweep {
+  if (idx < 10) return 'NONE';
+  const lookbackStart = Math.max(0, idx - 20);
+  let priorLow = Infinity;
+  let priorHigh = -Infinity;
+  for (let p = lookbackStart; p < idx; p++) {
+    if (bars[p].low < priorLow) priorLow = bars[p].low;
+    if (bars[p].high > priorHigh) priorHigh = bars[p].high;
+  }
+  const b = bars[idx];
+  const sweepBull = b.low < priorLow && b.close > priorLow;
+  const sweepBear = b.high > priorHigh && b.close < priorHigh;
+  if (sweepBull && !sweepBear) return 'BULLISH_SWEEP';
+  if (sweepBear && !sweepBull) return 'BEARISH_SWEEP';
+  return 'NONE';
 }
 
 function detectCausalSetupRegime(params: {
@@ -357,7 +381,8 @@ function buildFingerprintAt(
     bodyPct >= 0.35 ? 'BULLISH' : bodyPct <= -0.35 ? 'BEARISH' : 'NEUTRAL';
 
   const { trendStructure, bosSignal } = causalTrendAndBos(bars, idx);
-  const { setupRegime, patternTag } = detectCausalSetupRegime({
+  const liquiditySweep = detectCausalLiquiditySweep(bars, idx);
+  const { setupRegime, patternTag: basePatternTag } = detectCausalSetupRegime({
     idx,
     bars,
     emaStack,
@@ -369,6 +394,12 @@ function buildFingerprintAt(
     candleBias,
     bosSignal,
   });
+  const patternTag =
+    liquiditySweep === 'BULLISH_SWEEP'
+      ? `${basePatternTag} + Liquidity Sweep`
+      : liquiditySweep === 'BEARISH_SWEEP'
+        ? `${basePatternTag} + Sweep High`
+        : basePatternTag;
 
   return {
     barIndex: idx,
@@ -390,6 +421,7 @@ function buildFingerprintAt(
     candleBias,
     setupRegime,
     bosSignal,
+    liquiditySweep,
     patternTag,
   };
 }
@@ -414,13 +446,14 @@ export function computeSetupSimilarity(a: SetupFingerprint, b: SetupFingerprint)
     earned += a.aboveEma50 === b.aboveEma50 ? 2.5 : 0;
   }
 
-  // 2. Breakout / Reversal regime & BOS/CHoCH (14 pts)
+  // 2. Breakout / Reversal regime, BOS/CHoCH & Liquidity Sweeps (14 pts)
   possible += 14;
   const aReg = a.setupRegime ?? 'RANGE';
   const bReg = b.setupRegime ?? 'RANGE';
-  if (aReg === bReg) earned += 10;
-  else if (aReg === 'RANGE' || bReg === 'RANGE') earned += 3;
-  if ((a.bosSignal ?? 'NONE') === (b.bosSignal ?? 'NONE')) earned += 4;
+  if (aReg === bReg) earned += 8;
+  else if (aReg === 'RANGE' || bReg === 'RANGE') earned += 2.5;
+  if ((a.bosSignal ?? 'NONE') === (b.bosSignal ?? 'NONE')) earned += 3.5;
+  if ((a.liquiditySweep ?? 'NONE') === (b.liquiditySweep ?? 'NONE')) earned += 2.5;
 
   // 3. RSI proximity & zone (16 pts)
   possible += 16;
@@ -751,6 +784,9 @@ function simulateMatchedTradesForDirection(params: {
   let unresolvedCount = 0;
   let oosTp1Hits = 0;
   let oosSlHits = 0;
+  let winReturnSumPct = 0;
+  let lossReturnAbsSumPct = 0;
+  const roundTripCostPct = (costAppliedBps / 10000) * 100;
 
   matched.forEach((m, idx) => {
     const entry = m.fp.close;
@@ -854,9 +890,14 @@ function simulateMatchedTradesForDirection(params: {
       tp1HitCount += 1;
       if (tp2Hit) tp2HitCount += 1;
       if (idx >= oosStartIdx) oosTp1Hits += 1;
+      const targetAtr = tp2Hit ? recommendedTp2Atr : recommendedTp1Atr;
+      const grossGainPct = ((targetAtr * atr) / Math.max(1e-9, effEntry)) * 100;
+      winReturnSumPct += Math.max(0, grossGainPct - roundTripCostPct);
     } else if (firstHit === 'SL') {
       slHitCount += 1;
       if (idx >= oosStartIdx) oosSlHits += 1;
+      const grossLossPct = ((recommendedSlAtr * atr) / Math.max(1e-9, effEntry)) * 100;
+      lossReturnAbsSumPct += grossLossPct + roundTripCostPct;
     } else if (firstHit === 'AMBIGUOUS') {
       ambiguousCount += 1;
     } else {
@@ -877,6 +918,14 @@ function simulateMatchedTradesForDirection(params: {
   const validTrades = tp1HitCount + slHitCount;
   const oosValidTrades = oosTp1Hits + oosSlHits;
   const insufficient = insufficientGlobal || validTrades < Math.min(4, minimumSampleSize);
+  const avgProfitPct =
+    !insufficient && tp1HitCount > 0 ? Number((winReturnSumPct / tp1HitCount).toFixed(2)) : null;
+  const avgLossPct =
+    !insufficient && slHitCount > 0 ? Number((-lossReturnAbsSumPct / slHitCount).toFixed(2)) : null;
+  const expectancyPct =
+    !insufficient && validTrades > 0
+      ? Number(((winReturnSumPct - lossReturnAbsSumPct) / validTrades).toFixed(2))
+      : null;
 
   return {
     stats: {
@@ -890,6 +939,9 @@ function simulateMatchedTradesForDirection(params: {
       tp1HitRatePct: !insufficient && validTrades > 0 ? Number(((tp1HitCount / validTrades) * 100).toFixed(1)) : null,
       tp2HitRatePct: !insufficient && validTrades > 0 ? Number(((tp2HitCount / validTrades) * 100).toFixed(1)) : null,
       slHitRatePct: !insufficient && validTrades > 0 ? Number(((slHitCount / validTrades) * 100).toFixed(1)) : null,
+      avgProfitPct,
+      avgLossPct,
+      expectancyPct,
       medianMfeAtr: Number(quantile(mfeArr, 0.5).toFixed(2)),
       medianMaeAtr: Number(quantile(maeArr, 0.5).toFixed(2)),
       medianMfePct: Number(quantile(mfePctList, 0.5).toFixed(2)),
@@ -1005,6 +1057,9 @@ export function findSimilarHistoricalSetups(params: {
     tp1HitRatePct: null,
     tp2HitRatePct: null,
     slHitRatePct: null,
+    avgProfitPct: null,
+    avgLossPct: null,
+    expectancyPct: null,
     medianMfeAtr: 0,
     medianMaeAtr: 0,
     medianMfePct: 0,
@@ -1037,6 +1092,7 @@ export function findSimilarHistoricalSetups(params: {
       averageSimilarityScore: null,
       detectedCurrentRegime: currentFp?.setupRegime ?? 'RANGE',
       detectedCurrentBos: currentFp?.bosSignal ?? 'NONE',
+      detectedCurrentSweep: currentFp?.liquiditySweep ?? 'NONE',
       currentPatternTag: currentFp?.patternTag ?? 'Unavailable',
       lookbackDaysScanned,
       strategyVersion,
@@ -1192,6 +1248,7 @@ export function findSimilarHistoricalSetups(params: {
       rawMatched.length > 0 ? Number((simSum / rawMatched.length).toFixed(1)) : null,
     detectedCurrentRegime: currentFp.setupRegime ?? 'RANGE',
     detectedCurrentBos: currentFp.bosSignal ?? 'NONE',
+    detectedCurrentSweep: currentFp.liquiditySweep ?? 'NONE',
     currentPatternTag: currentFp.patternTag ?? 'Range Equilibrium',
     lookbackDaysScanned,
     strategyVersion,

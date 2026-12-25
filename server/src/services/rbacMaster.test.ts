@@ -19,6 +19,7 @@ import {
   resolveUserRole,
 } from './ownerIdentity.js';
 import { setOtpTestTransportForTests } from './authService.js';
+import { setFirebaseTokenVerifierForTests } from './firebaseAdminService.js';
 import { computeRazorpayPaymentSignature, createSubscriptionOrder } from './razorpayService.js';
 import {
   AnalysisQuotaError,
@@ -142,6 +143,7 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
 
   after(async () => {
     setOtpTestTransportForTests(null);
+    setFirebaseTokenVerifierForTests(null);
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -521,21 +523,32 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
       assert.equal(r.data.chargeType, 'ADMIN_UNLIMITED');
     }
 
-    // 3. Password change + logout retains permanent ADMIN role
-    const otpSend = await reqJson('POST', '/api/auth/forgot-password/send-otp', {
-      body: { channel: 'mobile', identifier: testPhone },
-    });
-    assert.equal(otpSend.status, 200);
-    assert.equal(otpSend.data.devOtpPreview, undefined);
-    const resetRes = await reqJson('POST', '/api/auth/forgot-password/reset', {
-      body: {
-        channel: 'mobile',
-        identifier: testPhone,
-        otp: lastTestSmsOtp,
-        newPassword: newPw,
-      },
-    });
-    assert.equal(resetRes.status, 200);
+    // 3. Password change via Firebase Phone verification retains permanent ADMIN role
+    setFirebaseTokenVerifierForTests(async () => ({
+      uid: `fb-reset-${testPhoneId.slice(-6)}`,
+      phone_number: testPhone,
+      auth_time: Math.floor(Date.now() / 1000),
+      firebase: { sign_in_provider: 'phone' },
+    }));
+    try {
+      const otpSend = await reqJson('POST', '/api/auth/forgot-password/send-otp', {
+        body: { channel: 'mobile', identifier: testPhone },
+      });
+      assert.equal(otpSend.status, 200);
+      assert.equal(otpSend.data.provider, 'firebase');
+      const resetRes = await reqJson('POST', '/api/auth/forgot-password/reset', {
+        body: {
+          channel: 'mobile',
+          identifier: testPhone,
+          idToken: `fb-reset-token-${crypto.randomUUID()}`,
+          newPassword: newPw,
+        },
+      });
+      assert.equal(resetRes.status, 200);
+    } finally {
+      setFirebaseTokenVerifierForTests(null);
+      db.prepare('DELETE FROM consumed_firebase_tokens WHERE phone_number = ?').run(testPhone);
+    }
     const rowAfterReset = db
       .prepare('SELECT role FROM users WHERE id = ?')
       .get(testPhoneId) as { role: string };
@@ -667,51 +680,65 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
       cleanupUserIds.push(otherPhoneReg.data.user.id);
       assert.equal(otherPhoneReg.data.user.role, 'user');
 
-      // 8 & 10. Normal user (including In-App OTP user) uses 10 free credits -> 11th blocks with 402 -> cannot self-escalate to ADMIN
-      const inAppId = `rbac-inapp-${crypto.randomUUID()}`;
-      cleanupUserIds.push(inAppId);
+      // 8 & 10. Verified Firebase mobile normal user uses 10 free credits -> 11th blocks with 402 -> cannot self-escalate to ADMIN; unverified legacy in_app_otp blocked (403)
+      const inAppId = `rbac-unverified-${crypto.randomUUID()}`;
+      const firebaseUserId = `rbac-fbuser-${crypto.randomUUID()}`;
+      cleanupUserIds.push(inAppId, firebaseUserId);
       const nowIso = new Date().toISOString();
       db.prepare(
         `INSERT INTO users (
            id, email, canonical_email, name, password_hash, role,
            email_verified, mobile_verified, authentication_methods, is_active, created_at, updated_at
-         ) VALUES (?, ?, ?, 'InApp Normal User', ?, 'user', 0, 0, '["in_app_otp","email_password"]', 1, ?, ?)`
+         ) VALUES (?, ?, ?, 'Unverified InApp Legacy', ?, 'user', 0, 0, '["in_app_otp","email_password"]', 1, ?, ?)`
       ).run(inAppId, `inapp_${inAppId.slice(-6)}@example.com`, `inapp_${inAppId.slice(-6)}@example.com`, hashPassword('UserPass#2026!'), nowIso, nowIso);
+      const unverifiedBlocked = await reqJson('POST', '/api/test-ai-gate', {
+        token: signSessionToken({ userId: inAppId, email: `inapp_${inAppId.slice(-6)}@example.com`, role: 'user' }),
+        body: { requestId: 'unverified-blocked' },
+      });
+      assert.equal(unverifiedBlocked.status, 403);
+
+      const fbUserPhone = `+916${String(Math.floor(100000000 + Math.random() * 899999999))}`;
+      db.prepare(
+        `INSERT INTO users (
+           id, mobile, canonical_mobile, name, password_hash, role,
+           email_verified, mobile_verified, authentication_methods, is_active, created_at, updated_at
+         ) VALUES (?, ?, ?, 'Firebase Normal User', NULL, 'user', 0, 1, '["firebase_phone","mobile_otp"]', 1, ?, ?)`
+      ).run(firebaseUserId, fbUserPhone, fbUserPhone, nowIso, nowIso);
       db.prepare(
         `INSERT INTO subscriptions (
            user_id, plan_id, status, billing_cycle, is_simulated_billing,
            free_credits_total, free_credits_used, updated_at
          ) VALUES (?, 'free', 'active', 'free', 0, 10, 0, ?)`
-      ).run(inAppId, nowIso);
+      ).run(firebaseUserId, nowIso);
 
-      const inAppToken = signSessionToken({
-        userId: inAppId,
-        email: `inapp_${inAppId.slice(-6)}@example.com`,
+      const fbUserToken = signSessionToken({
+        userId: firebaseUserId,
+        email: fbUserPhone,
         role: 'user',
       });
 
       for (let i = 0; i < 10; i++) {
         const okRun = await reqJson('POST', '/api/test-ai-gate', {
-          token: inAppToken,
-          body: { requestId: `inapp-free-${i}` },
+          token: fbUserToken,
+          body: { requestId: `fb-free-${i}` },
         });
         assert.equal(okRun.status, 200);
         assert.equal(okRun.data.chargeType, 'FREE_LIFETIME_CREDIT');
       }
       const blockedRun = await reqJson('POST', '/api/test-ai-gate', {
-        token: inAppToken,
-        body: { requestId: 'inapp-free-11' },
+        token: fbUserToken,
+        body: { requestId: 'fb-free-11' },
       });
       assert.equal(blockedRun.status, 402);
       assert.equal(blockedRun.data.code, 'FREE_CREDITS_EXHAUSTED');
 
-      const escalateRes = await reqJson('PATCH', `/api/admin/users/${inAppId}/status`, {
-        token: inAppToken,
+      const escalateRes = await reqJson('PATCH', `/api/admin/users/${firebaseUserId}/status`, {
+        token: fbUserToken,
         body: { role: 'admin', reason: 'Self promotion attempt' },
       });
       assert.equal(escalateRes.status, 403);
       assert.equal(
-        (db.prepare('SELECT role FROM users WHERE id = ?').get(inAppId) as { role: string }).role,
+        (db.prepare('SELECT role FROM users WHERE id = ?').get(firebaseUserId) as { role: string }).role,
         'user'
       );
 
@@ -741,12 +768,7 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
     }
   });
 
-  it('CENTRALIZED resolveUserRole & PERMANENT OWNER FIX: enforces exact normalization, promotes dev preview owner, prevents downgrade across restarts/refresh, and detects split conflicts', async () => {
-    const prevNodeEnv = process.env.NODE_ENV;
-    const prevPreview = process.env.WEBSITE_OTP_PREVIEW;
-    process.env.NODE_ENV = 'development';
-    process.env.WEBSITE_OTP_PREVIEW = 'true';
-
+  it('CENTRALIZED resolveUserRole & PERMANENT OWNER FIX: enforces exact normalization, Firebase phone verification, prevents downgrade across restarts/refresh, and detects split conflicts', async () => {
     try {
       // 1. Direct centralized resolveUserRole checks against official configured owner email & phone
       assert.equal(
@@ -765,7 +787,7 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
         resolveUserRole({ mobile: '+91-83201-60474', mobileVerified: 1 }),
         'admin'
       );
-      // Unverified email/phone without preview completion must NOT receive ADMIN
+      // Unverified email/phone must NEVER receive ADMIN
       assert.equal(
         resolveUserRole({ email: 'patelprince83201@gmail.com', emailVerified: 0 }),
         'user'
@@ -793,8 +815,7 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
         'admin'
       );
 
-      // 2. Preview-created owner stuck on role='user' (email_verified=0, authentication_methods=['website_otp_preview','email_password'])
-      // gets promoted permanently on bootstrapOwnerAdmin() & login & /me, and cannot be demoted via admin PATCH
+      // 2. Verified owner stuck on role='user' gets promoted permanently on bootstrapOwnerAdmin() & login & /me
       const previewOwnerEmail = `stuck.owner.${crypto.randomUUID().slice(0, 6)}@gmail.com`;
       const previewOwnerPhone = `+917${String(Math.floor(100000000 + Math.random() * 899999999))}`;
       const stuckId = `rbac-stuck-${crypto.randomUUID()}`;
@@ -815,7 +836,7 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
           `INSERT INTO users (
              id, email, canonical_email, name, password_hash, role,
              email_verified, mobile_verified, authentication_methods, is_active, created_at, updated_at
-           ) VALUES (?, ?, ?, 'Stuck Preview Owner', ?, 'user', 0, 0, '["website_otp_preview","email_password"]', 1, ?, ?)`
+           ) VALUES (?, ?, ?, 'Verified Owner Row', ?, 'user', 1, 0, '["email_password"]', 1, ?, ?)`
         ).run(stuckId, previewOwnerEmail, previewOwnerEmail, hashPassword(pw), nowIso, nowIso);
         db.prepare(
           `INSERT INTO subscriptions (
@@ -873,7 +894,6 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
           verifiedMobile: previewOwnerPhone,
           authMethods: ['email_password'],
         });
-        // Refuses silent overwrite when owner email row and separate phone row collide on conflicting mobile
         assert.equal(splitRes, null);
         const rowCountAfter = db
           .prepare('SELECT COUNT(*) as cnt FROM users WHERE email = ? OR mobile = ?')
@@ -886,48 +906,42 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
         config.security.ownerPhones.push(...prevPhones);
       }
 
-      // 3. Verify TEST 5 (Phone registered first -> Gmail OTP login lands on SAME ADMIN account & runs 100+ analyses)
-      // and TEST 6 (Gmail registered via /email/send-otp -> /verify-otp -> /complete-register -> Phone login lands on SAME ADMIN)
+      // 3. Verify Phone-first owner registered via Firebase Phone Auth -> Gmail OTP login lands on SAME ADMIN account & runs 100+ analyses
       const phoneFirstOwnerNum = `9${String(Math.floor(100000000 + Math.random() * 899999999))}`;
       const phoneFirstOwnerE164 = `+91${phoneFirstOwnerNum}`;
       const phoneFirstOwnerGmail = `phonefirst.owner.${crypto.randomUUID().slice(0, 6)}@gmail.com`;
       const prevEmails2 = [...config.security.adminEmails];
       const prevPhones2 = [...config.security.ownerPhones];
-
-      function extractCookie(headers: Headers, name: string): string | null {
-        const list =
-          typeof (headers as { getSetCookie?: () => string[] }).getSetCookie === 'function'
-            ? (headers as { getSetCookie: () => string[] }).getSetCookie()
-            : [headers.get('set-cookie') || ''].filter(Boolean);
-        for (const h of list) {
-          const kv = h.split(';')[0]?.trim();
-          if (kv?.startsWith(`${name}=`)) return kv;
-        }
-        return null;
-      }
+      const capturedEmails: Record<string, string> = {};
 
       try {
-        setOtpTestTransportForTests(null);
+        setOtpTestTransportForTests({
+          sendEmail: async ({ to, otp }) => {
+            capturedEmails[to] = otp;
+          },
+        });
+        setFirebaseTokenVerifierForTests(async (idToken) => ({
+          uid: `fb-rbac-${idToken.slice(-6)}`,
+          phone_number: phoneFirstOwnerE164,
+          auth_time: Math.floor(Date.now() / 1000),
+          firebase: { sign_in_provider: 'phone' },
+        }));
         config.security.adminEmails.length = 0;
         config.security.adminEmails.push(phoneFirstOwnerGmail);
         config.security.ownerPhones.length = 0;
         config.security.ownerPhones.push(phoneFirstOwnerE164);
 
-        const mobSendRes = await fetch(`${baseUrl}/api/auth/mobile/send-otp`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mobile: phoneFirstOwnerNum, countryCode: '+91', purpose: 'REGISTER_MOBILE' }),
+        const mobSendRes = await reqJson('POST', '/api/auth/mobile/send-otp', {
+          body: { mobile: phoneFirstOwnerNum, countryCode: '+91', purpose: 'REGISTER_MOBILE' },
         });
-        const mobSendData = (await mobSendRes.json()) as Record<string, any>;
         assert.equal(mobSendRes.status, 200);
-        const mobCookie = extractCookie(mobSendRes.headers, 'tp_inapp_otp')!;
-        const mobReveal = await reqJson('POST', '/api/auth/in-app-otp/reveal', {
-          headers: { Cookie: mobCookie },
-          body: { challengeId: mobSendData.challengeId },
-        });
-        assert.equal(mobReveal.status, 200);
         const mobVerify = await reqJson('POST', '/api/auth/mobile/verify-otp', {
-          body: { mobile: phoneFirstOwnerNum, countryCode: '+91', otp: mobReveal.data.otp, purpose: 'REGISTER_MOBILE' },
+          body: {
+            mobile: phoneFirstOwnerNum,
+            countryCode: '+91',
+            idToken: `fb-rbac-token-${crypto.randomUUID()}`,
+            purpose: 'REGISTER_MOBILE',
+          },
         });
         assert.equal(mobVerify.status, 200);
         const mobComplete = await reqJson('POST', '/api/auth/mobile/complete-register', {
@@ -938,40 +952,24 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
         const singleId = mobComplete.data.user.id as string;
         cleanupUserIds.push(singleId);
 
-        // Confirm passwordless Gmail OTP login endpoint is removed
-        const removedGmailLogin = await reqJson('POST', '/api/auth/email/login/send-otp', {
-          body: { email: phoneFirstOwnerGmail },
-        });
-        assert.equal(removedGmailLogin.status, 404);
-
         // Register Owner Gmail+Password on the Phone-First account & log in via Email+Password -> must return SAME ADMIN account
         const ownerGmailPw = 'PhoneFirstGmail#2026!';
-        const gmailSendRes = await fetch(`${baseUrl}/api/auth/email/register`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const gmailSendRes = await reqJson('POST', '/api/auth/email/register', {
+          body: {
             name: 'Phone First Admin',
             email: phoneFirstOwnerGmail,
             password: ownerGmailPw,
             confirmPassword: ownerGmailPw,
-          }),
+          },
         });
-        const gmailSendData = (await gmailSendRes.json()) as Record<string, any>;
         assert.equal(gmailSendRes.status, 201);
-        const gmailCookie = extractCookie(gmailSendRes.headers, 'tp_inapp_otp')!;
-        const gmailReveal = await reqJson('POST', '/api/auth/in-app-otp/reveal', {
-          headers: { Cookie: gmailCookie },
-          body: { challengeId: gmailSendData.challengeId },
-        });
-        assert.equal(gmailReveal.status, 200);
         const gmailActivate = await reqJson('POST', '/api/auth/email/activate', {
-          body: { email: phoneFirstOwnerGmail, otp: gmailReveal.data.otp },
+          body: { email: phoneFirstOwnerGmail, otp: capturedEmails[phoneFirstOwnerGmail] },
         });
         assert.equal(gmailActivate.status, 200);
         assert.equal(gmailActivate.data.user.id, singleId);
         assert.equal(gmailActivate.data.user.role, 'admin');
 
-        // Sign in with Email & Password -> returns same ADMIN account
         const gmailLogin = await reqJson('POST', '/api/auth/login', {
           body: { email: phoneFirstOwnerGmail, password: ownerGmailPw },
         });
@@ -988,54 +986,22 @@ describe('Master RBAC, Owner Admin Bootstrap, Unlimited Admin & 10-Credit User S
           assert.equal(r.status, 200);
           assert.equal(r.data.chargeType, 'ADMIN_UNLIMITED');
         }
-
-        // Verify legacy /email/send-otp -> /email/verify-otp -> /email/complete-register flow also yields ADMIN
-        const legacyOwnerGmail = `legacy.owner.${crypto.randomUUID().slice(0, 6)}@gmail.com`;
-        config.security.adminEmails.push(legacyOwnerGmail);
-        const legSendRes = await fetch(`${baseUrl}/api/auth/email/send-otp`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: legacyOwnerGmail }),
-        });
-        const legSendData = (await legSendRes.json()) as Record<string, any>;
-        assert.equal(legSendRes.status, 200);
-        assert.equal(legSendData.previewMode, true);
-        const legCookie = extractCookie(legSendRes.headers, 'tp_inapp_otp')!;
-        const legReveal = await reqJson('POST', '/api/auth/in-app-otp/reveal', {
-          headers: { Cookie: legCookie },
-          body: { challengeId: legSendData.challengeId },
-        });
-        const legVer = await reqJson('POST', '/api/auth/email/verify-otp', {
-          body: { email: legacyOwnerGmail, otp: legReveal.data.otp },
-        });
-        assert.equal(legVer.status, 200);
-        const legComp = await reqJson('POST', '/api/auth/email/complete-register', {
-          body: {
-            verificationToken: legVer.data.verificationToken,
-            name: 'Legacy Route Owner',
-            password: 'LegacyOwner#2026!',
-          },
-        });
-        assert.equal(legComp.status, 201);
-        cleanupUserIds.push(legComp.data.user.id);
-        assert.equal(legComp.data.user.role, 'admin');
       } finally {
+        setFirebaseTokenVerifierForTests(null);
         setOtpTestTransportForTests({
           sendSms: async ({ otp }) => {
             lastTestSmsOtp = otp;
           },
           sendEmail: async () => {},
         });
+        db.prepare('DELETE FROM consumed_firebase_tokens WHERE phone_number = ?').run(phoneFirstOwnerE164);
         config.security.adminEmails.length = 0;
         config.security.adminEmails.push(...prevEmails2);
         config.security.ownerPhones.length = 0;
         config.security.ownerPhones.push(...prevPhones2);
       }
     } finally {
-      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = prevNodeEnv;
-      if (prevPreview === undefined) delete process.env.WEBSITE_OTP_PREVIEW;
-      else process.env.WEBSITE_OTP_PREVIEW = prevPreview;
+      setFirebaseTokenVerifierForTests(null);
     }
   });
 });
