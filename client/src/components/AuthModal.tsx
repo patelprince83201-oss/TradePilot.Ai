@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { ApiRequestError, api } from '../api';
 import {
+  applyRuntimeFirebaseConfig,
   confirmFirebasePhoneOtp,
   isFirebaseClientConfigured,
   resetFirebaseRecaptcha,
@@ -64,6 +65,9 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
   const [tab, setTab] = useState<ModalTab>('LOGIN_EMAIL');
   const [step, setStep] = useState<'START' | 'OTP' | 'COMPLETE'>('START');
   const [mobileVerificationToken, setMobileVerificationToken] = useState('');
+  const [smsSessionProvider, setSmsSessionProvider] = useState<'firebase' | 'twilio' | 'msg91'>(
+    'firebase'
+  );
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -115,6 +119,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
       setConfirmNewPassword('');
       setPendingUnverifiedEmail(null);
       setMobileVerificationToken('');
+      setSmsSessionProvider('firebase');
       setInfoMsg('');
       setError('');
       setOtpExpirySec(0);
@@ -137,6 +142,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
       .then((cap) => {
         if (cancelled) return;
         setDemoLoginEnabled(!IS_PROD_BUILD && Boolean(cap.demoLoginEnabled));
+        applyRuntimeFirebaseConfig(cap.firebaseWebConfig);
       })
       .catch(() => {
         if (!cancelled) {
@@ -165,8 +171,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
 
   if (!open) return null;
 
-  const isSignInMode =
-    tab === 'LOGIN_EMAIL' || tab === 'LOGIN_MOBILE';
+  const isSignInMode = tab === 'LOGIN_EMAIL' || tab === 'LOGIN_MOBILE';
   const isRegisterMode = tab === 'REGISTER_EMAIL' || tab === 'REGISTER_MOBILE';
 
   function startOtpTimers(expiresAtIso?: string, cooldownSeconds = 45, expiresInSeconds = 300) {
@@ -192,6 +197,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     setConfirmNewPassword('');
     setPendingUnverifiedEmail(null);
     setMobileVerificationToken('');
+    setSmsSessionProvider('firebase');
     setInfoMsg('');
     setError('');
     setOtpExpirySec(0);
@@ -244,6 +250,58 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
   function formatDisplayMobile(): string {
     const trimmed = mobile.trim();
     return trimmed.startsWith('+') ? trimmed : `${countryCode}${trimmed.replace(/^0+/, '')}`;
+  }
+
+  async function dispatchMobileOtpChallenge(
+    purpose: 'LOGIN_MOBILE' | 'REGISTER_MOBILE',
+    isResend: boolean
+  ) {
+    const res = isResend
+      ? await api.resendMobileOtp(mobile, purpose, countryCode)
+      : await api.sendMobileOtp(mobile, purpose, countryCode);
+    setSmsSessionProvider(res.provider);
+    if (res.provider === 'firebase') {
+      applyRuntimeFirebaseConfig(res.firebaseWebConfig);
+      if (!isFirebaseClientConfigured()) {
+        throw new Error(
+          'Firebase Web SDK configuration is missing. Configure VITE_FIREBASE_* in client/.env or Render environment variables.'
+        );
+      }
+      firebaseConfirmationRef.current = await sendFirebasePhoneOtp(
+        res.mobile,
+        'firebase-recaptcha-container'
+      );
+      setInfoMsg(
+        isResend
+          ? `New SMS OTP sent via Firebase to ${res.mobile}.`
+          : `SMS OTP sent via Firebase to ${res.mobile}. Enter the 6-digit code.`
+      );
+    } else {
+      firebaseConfirmationRef.current = null;
+      setInfoMsg(
+        isResend
+          ? `New SMS OTP sent via ${res.provider.toUpperCase()} to ${res.mobile}.`
+          : `SMS OTP sent via ${res.provider.toUpperCase()} to ${res.mobile}. Enter the 6-digit code.`
+      );
+    }
+    setOtp('');
+    startOtpTimers(res.expiresAt, res.cooldownSeconds ?? 45, res.expiresInSeconds ?? 300);
+  }
+
+  async function resolveMobileOtpProof(): Promise<{
+    verifiedMobile: string;
+    proof: { idToken?: string; otp?: string };
+  }> {
+    let verifiedMobile = formatDisplayMobile();
+    if (smsSessionProvider === 'firebase') {
+      if (!firebaseConfirmationRef.current) {
+        throw new Error('Firebase verification session expired. Please request a new SMS OTP.');
+      }
+      const fbVerified = await confirmFirebasePhoneOtp(firebaseConfirmationRef.current, otp);
+      verifiedMobile = fbVerified.phoneNumber || verifiedMobile;
+      return { verifiedMobile, proof: { idToken: fbVerified.idToken } };
+    }
+    return { verifiedMobile, proof: { otp: otp.trim() } };
   }
 
   async function handleDemo() {
@@ -373,7 +431,10 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     }
   }
 
-  async function handleSendMobileOtp(purpose: 'LOGIN_MOBILE' | 'REGISTER_MOBILE', e?: React.FormEvent) {
+  async function handleSendMobileOtp(
+    purpose: 'LOGIN_MOBILE' | 'REGISTER_MOBILE',
+    e?: React.FormEvent
+  ) {
     e?.preventDefault();
     setError('');
     setInfoMsg('');
@@ -382,23 +443,14 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
       setError(validationErr);
       return;
     }
-    if (!isFirebaseClientConfigured()) {
-      setError('Firebase Web configuration is missing. Configure VITE_FIREBASE_* in client/.env.');
-      return;
-    }
     setBusy(true);
     beginWebOtpBeforeSms();
     try {
-      const res = await api.sendMobileOtp(mobile, purpose, countryCode);
-      const confirmation = await sendFirebasePhoneOtp(res.mobile, 'firebase-recaptcha-container');
-      firebaseConfirmationRef.current = confirmation;
-      setInfoMsg(`Real SMS OTP sent via Firebase to ${res.mobile}. Enter the 6-digit code.`);
-      setOtp('');
-      startOtpTimers(res.expiresAt, res.cooldownSeconds ?? 45, res.expiresInSeconds ?? 300);
+      await dispatchMobileOtpChallenge(purpose, false);
       setStep('OTP');
     } catch (err) {
       stopWebOtpListener();
-      setError(err instanceof Error ? err.message : 'Unable to send Firebase SMS OTP.');
+      setError(err instanceof Error ? err.message : 'Unable to send SMS OTP.');
     } finally {
       setBusy(false);
     }
@@ -407,22 +459,13 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
   async function handleResendMobileOtp(purpose: 'LOGIN_MOBILE' | 'REGISTER_MOBILE') {
     if (resendCooldownSec > 0 || busy) return;
     setError('');
-    if (!isFirebaseClientConfigured()) {
-      setError('Firebase Web configuration is missing. Configure VITE_FIREBASE_* in client/.env.');
-      return;
-    }
     setBusy(true);
     beginWebOtpBeforeSms();
     try {
-      const res = await api.resendMobileOtp(mobile, purpose, countryCode);
-      const confirmation = await sendFirebasePhoneOtp(res.mobile, 'firebase-recaptcha-container');
-      firebaseConfirmationRef.current = confirmation;
-      setInfoMsg(`New SMS OTP sent via Firebase to ${res.mobile}.`);
-      setOtp('');
-      startOtpTimers(res.expiresAt, res.cooldownSeconds ?? 45, res.expiresInSeconds ?? 300);
+      await dispatchMobileOtpChallenge(purpose, true);
     } catch (err) {
       stopWebOtpListener();
-      setError(err instanceof Error ? err.message : 'Unable to resend Firebase SMS OTP.');
+      setError(err instanceof Error ? err.message : 'Unable to resend SMS OTP.');
     } finally {
       setBusy(false);
     }
@@ -435,19 +478,10 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
       setError('Please enter the complete 6-digit OTP.');
       return;
     }
-    if (!firebaseConfirmationRef.current) {
-      setError('Firebase verification session expired. Please request a new SMS OTP.');
-      return;
-    }
     setBusy(true);
     try {
-      const fbVerified = await confirmFirebasePhoneOtp(firebaseConfirmationRef.current, otp);
-      const res = await api.verifyMobileOtp(
-        fbVerified.phoneNumber || formatDisplayMobile(),
-        fbVerified.idToken,
-        'LOGIN_MOBILE',
-        countryCode
-      );
+      const { verifiedMobile, proof } = await resolveMobileOtpProof();
+      const res = await api.verifyMobileOtp(verifiedMobile, proof, 'LOGIN_MOBILE', countryCode);
       stopWebOtpListener();
       firebaseConfirmationRef.current = null;
       if (res.user) {
@@ -468,26 +502,22 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
       setError('Please enter the complete 6-digit OTP.');
       return;
     }
-    if (!firebaseConfirmationRef.current) {
-      setError('Firebase verification session expired. Please request a new SMS OTP.');
-      return;
-    }
     setBusy(true);
     try {
-      const fbVerified = await confirmFirebasePhoneOtp(firebaseConfirmationRef.current, otp);
+      const { verifiedMobile, proof } = await resolveMobileOtpProof();
       const verifyRes = await api.verifyMobileOtp(
-        fbVerified.phoneNumber || formatDisplayMobile(),
-        fbVerified.idToken,
+        verifiedMobile,
+        proof,
         'REGISTER_MOBILE',
         countryCode
       );
       stopWebOtpListener();
       firebaseConfirmationRef.current = null;
       if (!verifyRes.verificationToken) {
-        throw new Error('Firebase OTP verification failed.');
+        throw new Error('SMS OTP verification failed.');
       }
       setMobileVerificationToken(verifyRes.verificationToken);
-      setInfoMsg('Mobile verified via Firebase! Enter your full name to complete registration.');
+      setInfoMsg('Mobile number verified! Enter your full name to complete registration.');
       setOtp('');
       setStep('COMPLETE');
     } catch (err) {
@@ -534,10 +564,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
         setError(phoneErr);
         return;
       }
-      if (!isFirebaseClientConfigured()) {
-        setError('Firebase Web configuration is missing. Configure VITE_FIREBASE_* in client/.env.');
-        return;
-      }
     }
     setBusy(true);
     try {
@@ -547,19 +573,32 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
         forgotChannel === 'mobile' ? '+91' : undefined
       );
       if (forgotChannel === 'mobile') {
-        const cleanDigits = forgotIdentifier.replace(/[\s\-()]/g, '').replace(/^0+/, '');
-        const e164 = cleanDigits.startsWith('+') ? cleanDigits : `+91${cleanDigits}`;
-        firebaseConfirmationRef.current = await sendFirebasePhoneOtp(
-          e164,
-          'firebase-recaptcha-container'
+        const provider = res.provider || 'firebase';
+        setSmsSessionProvider(provider);
+        if (provider === 'firebase') {
+          applyRuntimeFirebaseConfig(res.firebaseWebConfig);
+          if (!isFirebaseClientConfigured()) {
+            throw new Error(
+              'Firebase Web SDK configuration is missing. Configure VITE_FIREBASE_* in client/.env or Render environment variables.'
+            );
+          }
+          const cleanDigits = forgotIdentifier.replace(/[\s\-()]/g, '').replace(/^0+/, '');
+          const e164 = cleanDigits.startsWith('+') ? cleanDigits : `+91${cleanDigits}`;
+          firebaseConfirmationRef.current = await sendFirebasePhoneOtp(
+            e164,
+            'firebase-recaptcha-container'
+          );
+          setInfoMsg('Real Firebase SMS OTP sent to your registered mobile number.');
+        } else {
+          firebaseConfirmationRef.current = null;
+          setInfoMsg(`SMS OTP sent via ${provider.toUpperCase()} to your registered mobile number.`);
+        }
+      } else {
+        setInfoMsg(
+          res.message || 'If a verified account matches, a 6-digit recovery OTP has been sent.'
         );
       }
       setOtp('');
-      setInfoMsg(
-        forgotChannel === 'mobile'
-          ? 'Real Firebase SMS OTP sent to your registered mobile number.'
-          : res.message || 'If a verified account matches, a 6-digit recovery OTP has been sent.'
-      );
       startOtpTimers(res.expiresAt, res.cooldownSeconds ?? 45, res.expiresInSeconds ?? 300);
       setStep('OTP');
     } catch (err) {
@@ -582,8 +621,10 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     }
     setBusy(true);
     try {
-      let otpOrToken = otp;
-      if (forgotChannel === 'mobile') {
+      let otpOrToken = otp.trim();
+      const useFirebaseForPhone =
+        forgotChannel === 'mobile' && smsSessionProvider === 'firebase';
+      if (useFirebaseForPhone) {
         if (!firebaseConfirmationRef.current) {
           throw new Error('Firebase verification session expired. Please request a new SMS OTP.');
         }
@@ -596,7 +637,8 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
         forgotIdentifier,
         otpOrToken,
         newPassword,
-        forgotChannel === 'mobile' ? '+91' : undefined
+        forgotChannel === 'mobile' ? '+91' : undefined,
+        useFirebaseForPhone
       );
       switchTab('LOGIN_EMAIL');
       setInfoMsg(res.message);
@@ -611,12 +653,13 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border tp-border tp-inset px-3 py-2 text-[11px] font-mono">
         <span
-          className={`inline-flex items-center gap-1 ${otpExpirySec === 0
+          className={`inline-flex items-center gap-1 ${
+            otpExpirySec === 0
               ? 'text-rose-400 font-semibold'
               : otpExpirySec <= 60
                 ? 'text-amber-400'
                 : 'tp-muted'
-            }`}
+          }`}
         >
           <Clock className="w-3.5 h-3.5" />
           {otpExpirySec > 0 ? `OTP expires in ${formatCountdown(otpExpirySec)}` : 'OTP expired'}
@@ -670,20 +713,18 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
           <button
             type="button"
             onClick={() => switchTab('LOGIN_EMAIL')}
-            className={`py-2 rounded-lg font-semibold cursor-pointer transition-colors ${isSignInMode
-                ? 'bg-sky-500 text-slate-950 shadow'
-                : 'tp-muted hover:tp-text'
-              }`}
+            className={`py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
+              isSignInMode ? 'bg-sky-500 text-slate-950 shadow' : 'tp-muted hover:tp-text'
+            }`}
           >
             Sign In
           </button>
           <button
             type="button"
             onClick={() => switchTab('REGISTER_EMAIL')}
-            className={`py-2 rounded-lg font-semibold cursor-pointer transition-colors ${isRegisterMode
-                ? 'bg-emerald-500 text-slate-950 shadow'
-                : 'tp-muted hover:tp-text'
-              }`}
+            className={`py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
+              isRegisterMode ? 'bg-emerald-500 text-slate-950 shadow' : 'tp-muted hover:tp-text'
+            }`}
           >
             Create Account
           </button>
@@ -695,10 +736,11 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
             <button
               type="button"
               onClick={() => switchTab('LOGIN_EMAIL')}
-              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${tab === 'LOGIN_EMAIL'
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                tab === 'LOGIN_EMAIL'
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
                   : 'tp-inset tp-border tp-muted hover:tp-text'
-                }`}
+              }`}
             >
               <Lock className="w-3.5 h-3.5" />
               Email & Password
@@ -706,10 +748,11 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
             <button
               type="button"
               onClick={() => switchTab('LOGIN_MOBILE')}
-              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${tab === 'LOGIN_MOBILE'
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                tab === 'LOGIN_MOBILE'
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
                   : 'tp-inset tp-border tp-muted hover:tp-text'
-                }`}
+              }`}
             >
               <Phone className="w-3.5 h-3.5" />
               Mobile OTP
@@ -722,10 +765,11 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
             <button
               type="button"
               onClick={() => switchTab('REGISTER_EMAIL')}
-              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${tab === 'REGISTER_EMAIL'
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                tab === 'REGISTER_EMAIL'
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
                   : 'tp-inset tp-border tp-muted hover:tp-text'
-                }`}
+              }`}
             >
               <Mail className="w-3.5 h-3.5" />
               Email & Password
@@ -733,10 +777,11 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
             <button
               type="button"
               onClick={() => switchTab('REGISTER_MOBILE')}
-              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${tab === 'REGISTER_MOBILE'
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                tab === 'REGISTER_MOBILE'
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
                   : 'tp-inset tp-border tp-muted hover:tp-text'
-                }`}
+              }`}
             >
               <Phone className="w-3.5 h-3.5" />
               Mobile OTP
@@ -840,7 +885,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
           </form>
         )}
 
-        {/* SIGN IN: MOBILE OTP (Optional when SMS provider is configured) */}
+        {/* SIGN IN: REAL SMS MOBILE OTP */}
         {tab === 'LOGIN_MOBILE' && (
           <form
             onSubmit={
@@ -881,7 +926,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
                   </div>
                 </div>
                 <p className="mt-1.5 text-[11px] tp-dim">
-                  Existing accounts sign in automatically; new verified numbers create a free user account.
+                  A unique 6-digit SMS OTP is sent directly to your entered mobile number. Existing accounts sign in automatically; new numbers register a free User account.
                 </p>
               </div>
             )}
@@ -932,7 +977,9 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
               className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm cursor-pointer disabled:opacity-50"
             >
               {busy
-                ? 'Please wait...'
+                ? step === 'START'
+                  ? 'Sending OTP...'
+                  : 'Verifying...'
                 : step === 'START'
                   ? 'Send OTP'
                   : 'Verify OTP'}
@@ -1296,10 +1343,11 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
                   type="button"
                   disabled={step !== 'START'}
                   onClick={() => setForgotChannel(ch)}
-                  className={`py-1.5 rounded-lg border text-xs cursor-pointer ${forgotChannel === ch
+                  className={`py-1.5 rounded-lg border text-xs cursor-pointer ${
+                    forgotChannel === ch
                       ? 'bg-amber-500/15 border-amber-500 text-amber-400 font-semibold'
                       : 'tp-inset tp-border tp-muted'
-                    }`}
+                  }`}
                 >
                   {ch === 'email' ? 'Via Email' : 'Via Phone (+91)'}
                 </button>

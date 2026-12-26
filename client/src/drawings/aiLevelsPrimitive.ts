@@ -3,6 +3,7 @@ import type {
   IChartApi,
   ISeriesApi,
   ISeriesPrimitive,
+  ISeriesPrimitiveAxisView,
   ISeriesPrimitivePaneRenderer,
   ISeriesPrimitivePaneView,
   SeriesAttachedParameter,
@@ -13,7 +14,6 @@ import type { AiAnalysisResult, OhlcvBar, Timeframe } from '../types';
 import {
   resolveNonOverlappingLabelPositions,
   type PositionedRightLabel,
-  type RightLabelInput,
 } from './aiLabelsLayout';
 import { validateAiTradeGeometry, type ValidatedAiTradeGeometry } from './aiLevelsValidation';
 import { pointToPixel, timeframeSeconds, timeToPixelX } from './coords';
@@ -82,7 +82,7 @@ export function resolveAiBoxSpanX(
     const lastBarX = timeToPixelX(lastBarTime, chart, bars, tfSec);
 
     // Hide boxes only when the user actually scrolled past the trade setup far into older history
-    if (lastBarX !== null && lastBarX > mediaWidth + 120) {
+    if (lastBarX !== null && lastBarX > mediaWidth + 240) {
       return null;
     }
     if (anchorX !== null) {
@@ -98,6 +98,74 @@ export function resolveAiBoxSpanX(
   const right = mediaWidth;
   if (right - left < 6) return null;
   return { left, right };
+}
+
+class AiLevelPriceAxisView implements ISeriesPrimitiveAxisView {
+  private primitive: AiLevelsPrimitive;
+  private kind: 'tp2' | 'tp1' | 'entry' | 'sl';
+
+  constructor(primitive: AiLevelsPrimitive, kind: 'tp2' | 'tp1' | 'entry' | 'sl') {
+    this.primitive = primitive;
+    this.kind = kind;
+  }
+
+  private resolveTarget(): { price: number; label: string; color: string } | null {
+    const state = this.primitive.getState();
+    const geom = this.primitive.getValidatedGeometry();
+    if (!state.visible || !(state.showLevels ?? true) || !geom) return null;
+
+    if (this.kind === 'tp2') {
+      if (!(state.showTp2 ?? true)) return null;
+      return { price: geom.target2, label: 'TP2', color: '#16A34A' };
+    }
+    if (this.kind === 'tp1') {
+      if (!(state.showTp1 ?? true)) return null;
+      return { price: geom.target1, label: 'TP1', color: '#10B981' };
+    }
+    if (this.kind === 'entry') {
+      return { price: geom.entry, label: 'ENTRY', color: '#0284C7' };
+    }
+    if (!(state.showSl ?? true)) return null;
+    return { price: geom.stopLoss, label: 'SL', color: '#EF4444' };
+  }
+
+  coordinate(): number {
+    const series = this.primitive.getSeries();
+    const target = this.resolveTarget();
+    if (!series || !target) return -1000;
+    const y = series.priceToCoordinate(target.price);
+    return y === null ? -1000 : y;
+  }
+
+  fixedCoordinate(): number | undefined {
+    return undefined;
+  }
+
+  visible(): boolean {
+    const series = this.primitive.getSeries();
+    const target = this.resolveTarget();
+    if (!series || !target) return false;
+    return series.priceToCoordinate(target.price) !== null;
+  }
+
+  tickVisible(): boolean {
+    return true;
+  }
+
+  text(): string {
+    const state = this.primitive.getState();
+    const target = this.resolveTarget();
+    if (!target) return '';
+    return `${target.label} ${formatLevelPrice(target.price, state.currency, state.tickSize)}`;
+  }
+
+  textColor(): string {
+    return '#FFFFFF';
+  }
+
+  backColor(): string {
+    return this.resolveTarget()?.color || '#334155';
+  }
 }
 
 class AiZonesRenderer implements ISeriesPrimitivePaneRenderer {
@@ -164,12 +232,33 @@ class AiZonesRenderer implements ISeriesPrimitivePaneRenderer {
         }
       };
 
-      // Lighter green reward extension (TP1 -> TP2) clearly distinguished from TP1 zone
-      drawZoneRect(yTp2ExtTop, yTp2ExtBottom, 'rgba(52, 211, 153, 0.11)', 'rgba(52, 211, 153, 0.50)');
-      // Main transparent GREEN Reward Box (Entry -> TP1) behind candlesticks
-      drawZoneRect(yRewardTop, yRewardBottom, 'rgba(16, 185, 129, 0.24)', 'rgba(16, 185, 129, 0.72)');
-      // Transparent RED Risk Box (Entry -> SL) behind candlesticks
-      drawZoneRect(yRiskTop, yRiskBottom, 'rgba(239, 68, 68, 0.24)', 'rgba(239, 68, 68, 0.72)');
+      // TP2 Green Shaded Zone (between TP1 and TP2)
+      if (state.showTp2 ?? true) {
+        drawZoneRect(
+          yTp2ExtTop,
+          yTp2ExtBottom,
+          'rgba(34, 197, 94, 0.14)',
+          'rgba(22, 163, 74, 0.60)'
+        );
+      }
+      // TP1 Green Shaded Zone (between Entry and TP1)
+      if (state.showTp1 ?? true) {
+        drawZoneRect(
+          yRewardTop,
+          yRewardBottom,
+          'rgba(16, 185, 129, 0.24)',
+          'rgba(16, 185, 129, 0.72)'
+        );
+      }
+      // SL Red Shaded Zone (between Entry and SL)
+      if (state.showSl ?? true) {
+        drawZoneRect(
+          yRiskTop,
+          yRiskBottom,
+          'rgba(239, 68, 68, 0.24)',
+          'rgba(239, 68, 68, 0.72)'
+        );
+      }
 
       ctx.restore();
     });
@@ -190,7 +279,6 @@ class AiLevelsRenderer implements ISeriesPrimitivePaneRenderer {
       if (!series || !chart) return;
 
       ctx.save();
-      ctx.font = '600 10px JetBrains Mono, monospace';
 
       // Clean vertical hairline when inspecting a historical match location
       const bars = state.bars || [];
@@ -214,63 +302,6 @@ class AiLevelsRenderer implements ISeriesPrimitivePaneRenderer {
           ctx.setLineDash([]);
         }
       }
-
-      const showLevels = state.visible && (state.showLevels ?? true);
-      const geom = this.primitive.getValidatedGeometry();
-      if (!showLevels || !geom) {
-        this.primitive.emitRightLabels([], mediaSize.height);
-        ctx.restore();
-        return;
-      }
-
-      // Never draw ENTRY text or floating labels inside the candlestick chart area.
-      // Instead, compute exact price-axis Y coordinates for TP1, TP2, and STOP LOSS
-      // and push deconflicted positions to the dedicated extreme-right label strip.
-      const ccy = state.currency;
-      const tick = state.tickSize;
-      const rawLabels: RightLabelInput[] = [];
-      if (state.showTp2 ?? true) {
-        const y = series.priceToCoordinate(geom.target2);
-        if (y !== null && y >= -24 && y <= mediaSize.height + 24) {
-          rawLabels.push({
-            id: 'tp2',
-            label: 'TP2',
-            price: geom.target2,
-            priceText: formatLevelPrice(geom.target2, ccy, tick),
-            color: '#16A34A',
-            exactY: y,
-          });
-        }
-      }
-      if (state.showTp1 ?? true) {
-        const y = series.priceToCoordinate(geom.target1);
-        if (y !== null && y >= -24 && y <= mediaSize.height + 24) {
-          rawLabels.push({
-            id: 'tp1',
-            label: 'TP1',
-            price: geom.target1,
-            priceText: formatLevelPrice(geom.target1, ccy, tick),
-            color: '#10B981',
-            exactY: y,
-          });
-        }
-      }
-      if (state.showSl ?? true) {
-        const y = series.priceToCoordinate(geom.stopLoss);
-        if (y !== null && y >= -24 && y <= mediaSize.height + 24) {
-          rawLabels.push({
-            id: 'sl',
-            label: 'STOP LOSS',
-            price: geom.stopLoss,
-            priceText: formatLevelPrice(geom.stopLoss, ccy, tick),
-            color: '#EF4444',
-            exactY: y,
-          });
-        }
-      }
-
-      const positioned = resolveNonOverlappingLabelPositions(rawLabels, mediaSize.height, 22, 4);
-      this.primitive.emitRightLabels(positioned, mediaSize.height);
 
       ctx.restore();
     });
@@ -308,6 +339,7 @@ export class AiLevelsPrimitive implements ISeriesPrimitive<Time> {
   private series: ISeriesApi<'Candlestick'> | null = null;
   private requestUpdateFn: (() => void) | null = null;
   private readonly views: readonly ISeriesPrimitivePaneView[];
+  private readonly axisViews: readonly ISeriesPrimitiveAxisView[];
   private state: AiLevelsOverlayState = {
     visible: true,
     showLevels: true,
@@ -316,10 +348,15 @@ export class AiLevelsPrimitive implements ISeriesPrimitive<Time> {
   };
   private validatedGeometry: ValidatedAiTradeGeometry | null = null;
   private lastLoggedInvalidKey = '';
-  private onRightLabelsUpdate: ((labels: PositionedRightLabel[], height: number) => void) | null = null;
 
   constructor() {
     this.views = [new AiZonesPaneView(this), new AiLevelsPaneView(this)];
+    this.axisViews = [
+      new AiLevelPriceAxisView(this, 'tp2'),
+      new AiLevelPriceAxisView(this, 'tp1'),
+      new AiLevelPriceAxisView(this, 'entry'),
+      new AiLevelPriceAxisView(this, 'sl'),
+    ];
   }
 
   attached(param: SeriesAttachedParameter<Time>): void {
@@ -336,6 +373,10 @@ export class AiLevelsPrimitive implements ISeriesPrimitive<Time> {
 
   paneViews(): readonly ISeriesPrimitivePaneView[] {
     return this.views;
+  }
+
+  priceAxisViews(): readonly ISeriesPrimitiveAxisView[] {
+    return this.axisViews;
   }
 
   autoscaleInfo(): AutoscaleInfo | null {
@@ -365,12 +406,15 @@ export class AiLevelsPrimitive implements ISeriesPrimitive<Time> {
     };
   }
 
-  setOnRightLabelsUpdate(cb: ((labels: PositionedRightLabel[], height: number) => void) | null): void {
-    this.onRightLabelsUpdate = cb;
+  // Kept as a no-op helper only for backward compatibility with callers
+  setOnRightLabelsUpdate(
+    _cb: ((labels: PositionedRightLabel[], height: number) => void) | null
+  ): void {
+    // Labels are now rendered natively via priceAxisViews() on Lightweight Charts' right price axis
   }
 
-  emitRightLabels(labels: PositionedRightLabel[], height: number): void {
-    this.onRightLabelsUpdate?.(labels, height);
+  emitRightLabels(_labels: PositionedRightLabel[], _height: number): void {
+    // Handled natively via priceAxisViews()
   }
 
   requestRedraw(): void {
@@ -385,7 +429,6 @@ export class AiLevelsPrimitive implements ISeriesPrimitive<Time> {
       this.lastLoggedInvalidKey = '';
     } else {
       this.validatedGeometry = null;
-      this.emitRightLabels([], 0);
       const dir = next.analysis?.direction ?? next.analysis?.signal;
       if (next.analysis && (dir === 'LONG' || dir === 'SHORT')) {
         const key = `${next.analysis.symbol}:${next.analysis.generatedAt}:${validation.reason}`;
@@ -414,3 +457,5 @@ export class AiLevelsPrimitive implements ISeriesPrimitive<Time> {
     return this.series;
   }
 }
+
+export { resolveNonOverlappingLabelPositions };

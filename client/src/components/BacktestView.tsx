@@ -266,7 +266,7 @@ export function BacktestView({
               onChange={(e) => setSelectedSymbol(e.target.value)}
               className="w-full px-3 py-2 rounded-lg tp-inset border tp-border text-xs font-mono tp-text"
             >
-              {(catalog.length > 0 ? catalog : [instrument]).map((c) => (
+              {(catalog.length > 0 ? catalog.filter((c) => c.market === 'CRYPTO') : [instrument]).map((c) => (
                 <option key={c.symbol} value={c.symbol}>
                   {c.symbol} — {c.displayName} ({c.exchange})
                 </option>

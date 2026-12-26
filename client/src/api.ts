@@ -39,37 +39,246 @@ import type {
   UserNotificationRecord,
 } from './types';
 
+interface FirebasePublicWebConfigPayload {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId: string;
+}
+
+const SESSION_TOKEN_KEY = 'tradepilot_session_token_v1';
+
+function normalizeApiOrigin(raw: string): string {
+  const clean = raw.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  return clean.endsWith('/api') ? clean.slice(0, -4) : clean;
+}
+
+const envVars = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+const API_ORIGIN = normalizeApiOrigin(envVars?.VITE_API_URL || envVars?.VITE_API_BASE_URL || '');
+
+export function getApiUrl(path: string): string {
+  const suffix = path.startsWith('/') ? path : `/${path}`;
+  return API_ORIGIN ? `${API_ORIGIN}/api${suffix}` : `/api${suffix}`;
+}
+
+export function getWebSocketUrl(): string {
+  const explicitWs = (envVars?.VITE_WS_URL || '').trim();
+  if (explicitWs) return explicitWs;
+  if (API_ORIGIN) {
+    try {
+      const parsed = new URL(API_ORIGIN);
+      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${parsed.host}/ws`;
+    } catch {
+      // Fallback below
+    }
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws`;
+}
+
+export function getStoredSessionToken(): string | null {
+  try {
+    return (
+      window.sessionStorage.getItem(SESSION_TOKEN_KEY) ||
+      window.localStorage.getItem(SESSION_TOKEN_KEY)
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSessionToken(token: string | null | undefined, persist = true): void {
+  try {
+    window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    window.localStorage.removeItem(SESSION_TOKEN_KEY);
+    clearClientApiCache();
+    if (!token) return;
+    if (persist) {
+      window.localStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    }
+  } catch {
+    // Storage unavailable (private mode or non-browser)
+  }
+}
+
+export function clearStoredSessionToken(): void {
+  setStoredSessionToken(null);
+}
+
 export class ApiRequestError extends Error {
   status: number;
   code?: string;
   email?: string;
-  constructor(message: string, status: number, extra?: { code?: string; email?: string }) {
+  retryAfterSeconds?: number;
+  constructor(
+    message: string,
+    status: number,
+    extra?: { code?: string; email?: string; retryAfterSeconds?: number }
+  ) {
     super(message);
     this.status = status;
     this.code = extra?.code;
     this.email = extra?.email;
+    this.retryAfterSeconds = extra?.retryAfterSeconds;
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`/api${path}`, {
-    ...options,
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const errObj = data as { error?: string; code?: string; email?: string };
-    throw new ApiRequestError(
-      errObj.error || `Request failed (${res.status})`,
-      res.status,
-      { code: errObj.code, email: errObj.email }
+const GET_MICRO_CACHE_TTL_MS = 1500;
+const inFlightGetRequests = new Map<string, Promise<unknown>>();
+const recentGetCache = new Map<string, { data: unknown; expiresAt: number }>();
+
+export function clearClientApiCache(): void {
+  recentGetCache.clear();
+  inFlightGetRequests.clear();
+}
+
+function parseRetryAfterHeader(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return Math.ceil(asNum);
+  }
+  const asDate = Date.parse(trimmed);
+  if (!Number.isNaN(asDate)) {
+    const diffSec = Math.ceil((asDate - Date.now()) / 1000);
+    return diffSec > 0 ? diffSec : undefined;
+  }
+  return undefined;
+}
+
+function withCallerSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      new ApiRequestError('Request cancelled.', 499, { code: 'REQUEST_ABORTED' })
     );
   }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new ApiRequestError('Request cancelled.', 499, { code: 'REQUEST_ABORTED' }));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function executeHttpRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const storedToken = getStoredSessionToken();
+  const isHeavyMarketEndpoint =
+    path.startsWith('/markets/candles') || path.startsWith('/markets/analyze');
+  const timeoutMs = isHeavyMarketEndpoint ? 30000 : 15000;
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(getApiUrl(path), {
+      ...options,
+      signal: controller.signal,
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(storedToken ? { Authorization: `Bearer ${storedToken}` } : {}),
+        ...(options.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiRequestError(
+        'API request timed out. Please verify backend server connectivity.',
+        408,
+        { code: 'REQUEST_TIMEOUT' }
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && path === '/auth/me') {
+      clearStoredSessionToken();
+    }
+    const errObj = data as {
+      error?: string;
+      code?: string;
+      email?: string;
+      retryAfterSeconds?: number;
+    };
+    const retryAfterSeconds =
+      errObj.retryAfterSeconds ?? parseRetryAfterHeader(res.headers.get('retry-after'));
+    const fallbackMessage =
+      res.status === 429
+        ? `Rate limit reached. Please wait ${retryAfterSeconds ? `${retryAfterSeconds}s` : 'a moment'} before retrying.`
+        : `Request failed (${res.status})`;
+    throw new ApiRequestError(errObj.error || fallbackMessage, res.status, {
+      code: errObj.code || (res.status === 429 ? 'RATE_LIMITED' : undefined),
+      email: errObj.email,
+      retryAfterSeconds,
+    });
+  }
   return data as T;
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  const callerSignal = options.signal ?? undefined;
+
+  if (method !== 'GET') {
+    // Any mutating call invalidates the short GET micro-cache so reads reflect updates immediately.
+    recentGetCache.clear();
+    return executeHttpRequest<T>(path, options);
+  }
+
+  const storedToken = getStoredSessionToken();
+  const authScope = storedToken ? storedToken.slice(-16) : 'anon';
+  const cacheKey = `${authScope}::${getApiUrl(path)}`;
+  const now = Date.now();
+
+  const cached = recentGetCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return withCallerSignal(Promise.resolve(cached.data as T), callerSignal);
+  }
+
+  const inFlight = inFlightGetRequests.get(cacheKey);
+  if (inFlight) {
+    return withCallerSignal(inFlight as Promise<T>, callerSignal);
+  }
+
+  // Strip caller signal before running shared fetch so one aborted consumer does not starve another.
+  const { signal: _ignoredSignal, ...sharedOptions } = options;
+  const networkPromise = executeHttpRequest<T>(path, sharedOptions)
+    .then((result) => {
+      recentGetCache.set(cacheKey, {
+        data: result,
+        expiresAt: Date.now() + GET_MICRO_CACHE_TTL_MS,
+      });
+      return result;
+    })
+    .finally(() => {
+      if (inFlightGetRequests.get(cacheKey) === networkPromise) {
+        inFlightGetRequests.delete(cacheKey);
+      }
+    });
+
+  inFlightGetRequests.set(cacheKey, networkPromise);
+  return withCallerSignal(networkPromise, callerSignal);
 }
 
 export const api = {
@@ -82,18 +291,22 @@ export const api = {
       emailConfigured: boolean;
       emailDomainVerified?: boolean | null;
       smsOtpEnabled: boolean;
-      smsProviderActive: 'firebase' | 'none';
+      smsProviderActive: 'firebase' | 'twilio' | 'msg91' | 'none';
       firebaseProjectId?: string | null;
+      firebaseWebConfig?: FirebasePublicWebConfigPayload | null;
       demoLoginEnabled: boolean;
       otpExpirySeconds: number;
       resendCooldownSeconds: number;
     }>('/auth/capabilities'),
   me: () => request<{ user: UserProfile }>('/auth/me'),
-  login: (email: string, password: string, rememberMe = true) =>
-    request<{ user: UserProfile }>('/auth/login', {
+  login: async (email: string, password: string, rememberMe = true) => {
+    const res = await request<{ user: UserProfile; token?: string }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password, rememberMe }),
-    }),
+    });
+    if (res.token) setStoredSessionToken(res.token, rememberMe);
+    return res;
+  },
   registerEmail: (payload: {
     name: string;
     email: string;
@@ -115,11 +328,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  activateEmail: (email: string, otp: string) =>
-    request<{ ok: boolean; user: UserProfile }>('/auth/email/activate', {
-      method: 'POST',
-      body: JSON.stringify({ email, otp }),
-    }),
+  activateEmail: async (email: string, otp: string) => {
+    const res = await request<{ ok: boolean; user: UserProfile; token?: string }>(
+      '/auth/email/activate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email, otp }),
+      }
+    );
+    if (res.token) setStoredSessionToken(res.token, true);
+    return res;
+  },
   resendEmailOtp: (email: string) =>
     request<{
       ok: boolean;
@@ -146,20 +365,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ email, otp }),
     }),
-  completeEmailRegister: (verificationToken: string, name: string, password: string) =>
-    request<{ user: UserProfile }>('/auth/email/complete-register', {
+  completeEmailRegister: async (verificationToken: string, name: string, password: string) => {
+    const res = await request<{ user: UserProfile; token?: string }>('/auth/email/complete-register', {
       method: 'POST',
       body: JSON.stringify({ verificationToken, name, password }),
-    }),
+    });
+    if (res.token) setStoredSessionToken(res.token, true);
+    return res;
+  },
   sendMobileOtp: (mobile: string, purpose: 'REGISTER_MOBILE' | 'LOGIN_MOBILE', countryCode?: string) =>
     request<{
       ok: boolean;
-      provider: 'firebase';
+      provider: 'firebase' | 'twilio' | 'msg91';
       mobile: string;
       expiresAt: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
       deliveryMode: string;
+      firebaseWebConfig?: FirebasePublicWebConfigPayload | null;
       message: string;
     }>('/auth/mobile/send-otp', {
       method: 'POST',
@@ -172,71 +395,93 @@ export const api = {
   ) =>
     request<{
       ok: boolean;
-      provider: 'firebase';
+      provider: 'firebase' | 'twilio' | 'msg91';
       mobile: string;
       expiresAt: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
       deliveryMode: string;
+      firebaseWebConfig?: FirebasePublicWebConfigPayload | null;
       message: string;
     }>('/auth/mobile/resend-otp', {
       method: 'POST',
       body: JSON.stringify({ mobile, purpose, ...(countryCode ? { countryCode } : {}) }),
     }),
-  verifyMobileOtp: (
+  verifyMobileOtp: async (
     mobile: string,
-    idToken: string,
+    proof: { idToken?: string; otp?: string } | string,
     purpose: 'REGISTER_MOBILE' | 'LOGIN_MOBILE',
     countryCode?: string
-  ) =>
-    request<{
+  ) => {
+    const proofPayload =
+      typeof proof === 'string'
+        ? { idToken: proof }
+        : { ...(proof.idToken ? { idToken: proof.idToken } : {}), ...(proof.otp ? { otp: proof.otp } : {}) };
+    const res = await request<{
       ok: boolean;
       verificationToken?: string;
       user?: UserProfile;
+      token?: string;
       isNewAccount?: boolean;
     }>('/auth/mobile/verify-otp', {
       method: 'POST',
-      body: JSON.stringify({ mobile, idToken, purpose, ...(countryCode ? { countryCode } : {}) }),
-    }),
-  completeMobileRegister: (verificationToken: string, name: string, password?: string) =>
-    request<{ user: UserProfile }>('/auth/mobile/complete-register', {
-      method: 'POST',
-      body: JSON.stringify({
-        verificationToken,
-        name,
-        ...(password ? { password } : {}),
-      }),
-    }),
+      body: JSON.stringify({ mobile, ...proofPayload, purpose, ...(countryCode ? { countryCode } : {}) }),
+    });
+    if (res.token) setStoredSessionToken(res.token, true);
+    return res;
+  },
+  completeMobileRegister: async (verificationToken: string, name: string, password?: string) => {
+    const res = await request<{ user: UserProfile; token?: string }>(
+      '/auth/mobile/complete-register',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          verificationToken,
+          name,
+          ...(password ? { password } : {}),
+        }),
+      }
+    );
+    if (res.token) setStoredSessionToken(res.token, true);
+    return res;
+  },
   forgotSendOtp: (channel: 'email' | 'mobile', identifier: string, countryCode?: string) =>
     request<{
       ok: boolean;
-      provider?: 'firebase';
+      provider?: 'firebase' | 'twilio' | 'msg91';
       expiresAt?: string;
       expiresInSeconds?: number;
       cooldownSeconds?: number;
       deliveryMode: string;
+      firebaseWebConfig?: FirebasePublicWebConfigPayload | null;
       message?: string;
     }>('/auth/forgot-password/send-otp', {
       method: 'POST',
       body: JSON.stringify({ channel, identifier, ...(countryCode ? { countryCode } : {}) }),
     }),
-  forgotResetPassword: (
+  forgotResetPassword: async (
     channel: 'email' | 'mobile',
     identifier: string,
     otpOrIdToken: string,
     newPassword: string,
-    countryCode?: string
-  ) =>
-    request<{ ok: boolean; message: string }>('/auth/forgot-password/reset', {
+    countryCode?: string,
+    isMobileFirebase = true
+  ) => {
+    const res = await request<{ ok: boolean; message: string }>('/auth/forgot-password/reset', {
       method: 'POST',
       body: JSON.stringify({
         channel,
         identifier,
-        ...(channel === 'mobile' ? { idToken: otpOrIdToken } : { otp: otpOrIdToken }),
+        ...(channel === 'mobile' && isMobileFirebase
+          ? { idToken: otpOrIdToken }
+          : { otp: otpOrIdToken }),
         newPassword,
         ...(countryCode ? { countryCode } : {}),
       }),
-    }),
+    });
+    clearStoredSessionToken();
+    return res;
+  },
   sendLinkEmailOtp: (email: string) =>
     request<{
       ok: boolean;
@@ -255,19 +500,31 @@ export const api = {
   sendLinkMobileOtp: (mobile: string, countryCode?: string) =>
     request<{
       ok: boolean;
-      provider: 'firebase';
+      provider: 'firebase' | 'twilio' | 'msg91';
       mobile: string;
       expiresAt: string;
+      expiresInSeconds?: number;
+      cooldownSeconds?: number;
       deliveryMode: string;
+      firebaseWebConfig?: FirebasePublicWebConfigPayload | null;
     }>('/auth/link/mobile/send-otp', {
       method: 'POST',
       body: JSON.stringify({ mobile, ...(countryCode ? { countryCode } : {}) }),
     }),
-  verifyLinkMobileOtp: (mobile: string, idToken: string, countryCode?: string) =>
-    request<{ ok: boolean; user: UserProfile }>('/auth/link/mobile/verify', {
+  verifyLinkMobileOtp: (
+    mobile: string,
+    proof: { idToken?: string; otp?: string } | string,
+    countryCode?: string
+  ) => {
+    const proofPayload =
+      typeof proof === 'string'
+        ? { idToken: proof }
+        : { ...(proof.idToken ? { idToken: proof.idToken } : {}), ...(proof.otp ? { otp: proof.otp } : {}) };
+    return request<{ ok: boolean; user: UserProfile }>('/auth/link/mobile/verify', {
       method: 'POST',
-      body: JSON.stringify({ mobile, idToken, ...(countryCode ? { countryCode } : {}) }),
-    }),
+      body: JSON.stringify({ mobile, ...proofPayload, ...(countryCode ? { countryCode } : {}) }),
+    });
+  },
   sendRecoveryOtp: (email: string) =>
     request<{ ok: boolean; deliveryMode: string }>(
       '/auth/recovery/send-otp',
@@ -281,17 +538,30 @@ export const api = {
   getSessions: () => request<{ sessions: AuthSessionRecord[] }>('/auth/sessions'),
   revokeSession: (id: string) =>
     request<{ ok: boolean }>(`/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  logoutAll: () => request<{ ok: boolean }>('/auth/logout-all', { method: 'POST' }),
+  logoutAll: async () => {
+    const res = await request<{ ok: boolean }>('/auth/logout-all', { method: 'POST' });
+    clearStoredSessionToken();
+    return res;
+  },
   getAuditLogs: () => request<{ logs: SecurityAuditLog[] }>('/auth/audit-logs'),
-  demoLogin: () => request<{ user: UserProfile }>('/auth/demo', { method: 'POST' }),
-  logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
+  demoLogin: async () => {
+    const res = await request<{ user: UserProfile; token?: string }>('/auth/demo', {
+      method: 'POST',
+    });
+    if (res.token) setStoredSessionToken(res.token, true);
+    return res;
+  },
+  logout: async () => {
+    const res = await request<{ ok: boolean }>('/auth/logout', { method: 'POST' });
+    clearStoredSessionToken();
+    return res;
+  },
 
   // Markets
   getCatalog: () => request<{ instruments: MarketInstrument[] }>('/markets/catalog'),
   searchMarkets: (q: string, market?: MarketCategory) =>
     request<{ query: string; count: number; instruments: MarketInstrument[] }>(
-      `/markets/search?q=${encodeURIComponent(q)}${
-        market ? `&market=${encodeURIComponent(market)}` : ''
+      `/markets/search?q=${encodeURIComponent(q)}${market ? `&market=${encodeURIComponent(market)}` : ''
       }`
     ),
   getMarketHealth: () => request<ProviderHealthSnapshot>('/markets/health'),
@@ -312,16 +582,20 @@ export const api = {
   getCandles: (
     symbol: string,
     timeframe: Timeframe,
-    options: { limit?: number; range?: HistoricalRangePreset; beforeTime?: number } | number = {}
+    options:
+      | { limit?: number; range?: HistoricalRangePreset; beforeTime?: number; signal?: AbortSignal }
+      | number = {}
   ) => {
     const opts = typeof options === 'number' ? { limit: options } : options;
     const qs = new URLSearchParams({ timeframe });
     if (opts.limit) qs.set('limit', String(opts.limit));
     if (opts.range) qs.set('range', opts.range);
     if (opts.beforeTime) qs.set('beforeTime', String(opts.beforeTime));
-    return request<CandlesResponse>(`/markets/candles/${encodeURIComponent(symbol)}?${qs.toString()}`);
+    return request<CandlesResponse>(`/markets/candles/${encodeURIComponent(symbol)}?${qs.toString()}`, {
+      signal: opts.signal,
+    });
   },
-  getIndicators: (symbol: string, timeframe: Timeframe) =>
+  getIndicators: (symbol: string, timeframe: Timeframe, signal?: AbortSignal) =>
     request<{
       symbol: string;
       timeframe: Timeframe;
@@ -329,9 +603,9 @@ export const api = {
       source?: string;
       message?: string;
       bundle: IndicatorBundle | null;
-    }>(`/markets/indicators/${encodeURIComponent(symbol)}?timeframe=${timeframe}`),
-  getOrderBook: (symbol: string) =>
-    request<OrderBookSnapshot>(`/markets/orderbook/${encodeURIComponent(symbol)}`),
+    }>(`/markets/indicators/${encodeURIComponent(symbol)}?timeframe=${timeframe}`, { signal }),
+  getOrderBook: (symbol: string, signal?: AbortSignal) =>
+    request<OrderBookSnapshot>(`/markets/orderbook/${encodeURIComponent(symbol)}`, { signal }),
   analyzeMarket: (symbol: string, timeframe: Timeframe, requestId?: string) =>
     request<{
       analysis: AiAnalysisResult;
@@ -688,7 +962,12 @@ export const api = {
       channelStatus: NotificationChannelStatus;
     }>('/notifications/preferences'),
   updateNotificationPreferences: (
-    payload: Partial<Pick<NotificationPreferences, 'emailEnabled' | 'pushEnabled' | 'inAppEnabled' | 'soundEnabled'>>
+    payload: Partial<
+      Pick<
+        NotificationPreferences,
+        'emailEnabled' | 'pushEnabled' | 'inAppEnabled' | 'soundEnabled' | 'telegramEnabled' | 'telegramChatId'
+      >
+    >
   ) =>
     request<{
       preferences: NotificationPreferences;

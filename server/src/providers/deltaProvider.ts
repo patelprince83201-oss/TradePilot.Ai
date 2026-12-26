@@ -3,7 +3,7 @@ import { config } from '../config.js';
 import { db } from '../db.js';
 import type { MarketInstrument } from './catalog.js';
 import { upsertDynamicCryptoInstruments } from './catalog.js';
-import { providerHealth } from './adapters/baseAdapter.js';
+import { parseRetryAfterMs, providerHealth } from './adapters/baseAdapter.js';
 import {
   getMarketSessionInfo,
   timeframeToSeconds,
@@ -101,6 +101,8 @@ let deltaTickersCache: { bySymbol: Map<string, DeltaTickerRow>; expiresAt: numbe
 let inFlightTickersFetch: Promise<Map<string, DeltaTickerRow>> | null = null;
 let lastCatalogSyncAt = 0;
 const inFlightRequests = new Map<string, Promise<CandlesResponse>>();
+const orderBookCache = new Map<string, { value: OrderBookSnapshot; expiresAt: number }>();
+const inFlightOrderBookFetches = new Map<string, Promise<OrderBookSnapshot>>();
 
 function registerTickersIntoCatalog(bySymbol: Map<string, DeltaTickerRow>): void {
   const discovered: Array<MarketInstrument & { _turnover?: number }> = [];
@@ -207,7 +209,9 @@ async function deltaGetJson<T>(pathAndQuery: string, timeoutMs = 10000): Promise
           const status = res.statusCode || 500;
           if (status < 200 || status >= 300) {
             const msg = `HTTP ${status} from Delta Exchange (${pathAndQuery.split('?')[0]})`;
-            providerHealth.recordError('delta_exchange', msg, status);
+            const retryAfterMs =
+              status === 429 ? parseRetryAfterMs(res.headers['retry-after']) : undefined;
+            providerHealth.recordError('delta_exchange', msg, status, retryAfterMs);
             reject(new Error(msg));
             return;
           }
@@ -911,49 +915,69 @@ export async function fetchDeltaOrderBook(inst: MarketInstrument): Promise<Order
     };
   }
 
-  try {
-    const resp = await deltaGetJson<{
-      success?: boolean;
-      result?: { buy?: DeltaOrderBookLevel[]; sell?: DeltaOrderBookLevel[] };
-    }>(`/v2/l2orderbook/${encodeURIComponent(inst.deltaSymbol)}`, 7000);
-
-    const rawBids = resp?.result?.buy || [];
-    const rawAsks = resp?.result?.sell || [];
-
-    const mapLevels = (levels: DeltaOrderBookLevel[]): OrderBookLevel[] => {
-      let running = 0;
-      const out: OrderBookLevel[] = [];
-      for (const lv of levels.slice(0, 20)) {
-        const price = Number(lv.price);
-        const quantity = Number(lv.size ?? lv.depth ?? 0);
-        if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
-          continue;
-        }
-        running += quantity;
-        out.push({ price, quantity, total: Number(running.toFixed(4)) });
-      }
-      return out;
-    };
-
-    return {
-      symbol: inst.symbol,
-      status: 'LIVE',
-      bids: mapLevels(rawBids),
-      asks: mapLevels(rawAsks),
-      source: `Delta Exchange L2 (${inst.deltaSymbol})`,
-      timestamp: nowIso,
-    };
-  } catch (err) {
-    return {
-      symbol: inst.symbol,
-      status: 'UPSTREAM_UNAVAILABLE',
-      bids: [],
-      asks: [],
-      source: 'Delta Exchange India',
-      timestamp: nowIso,
-      message: err instanceof Error ? err.message : 'Unable to fetch Delta Exchange order book.',
-    };
+  const cached = orderBookCache.get(inst.symbol);
+  if (cached && cached.expiresAt > Date.now()) {
+    providerHealth.recordCacheHit('delta_exchange');
+    return cached.value;
   }
+
+  const existing = inFlightOrderBookFetches.get(inst.symbol);
+  if (existing) {
+    return existing;
+  }
+
+  const work = (async (): Promise<OrderBookSnapshot> => {
+    try {
+      const resp = await deltaGetJson<{
+        success?: boolean;
+        result?: { buy?: DeltaOrderBookLevel[]; sell?: DeltaOrderBookLevel[] };
+      }>(`/v2/l2orderbook/${encodeURIComponent(inst.deltaSymbol!)}`, 7000);
+
+      const rawBids = resp?.result?.buy || [];
+      const rawAsks = resp?.result?.sell || [];
+
+      const mapLevels = (levels: DeltaOrderBookLevel[]): OrderBookLevel[] => {
+        let running = 0;
+        const out: OrderBookLevel[] = [];
+        for (const lv of levels.slice(0, 20)) {
+          const price = Number(lv.price);
+          const quantity = Number(lv.size ?? lv.depth ?? 0);
+          if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
+            continue;
+          }
+          running += quantity;
+          out.push({ price, quantity, total: Number(running.toFixed(4)) });
+        }
+        return out;
+      };
+
+      const snapshot: OrderBookSnapshot = {
+        symbol: inst.symbol,
+        status: 'LIVE',
+        bids: mapLevels(rawBids),
+        asks: mapLevels(rawAsks),
+        source: `Delta Exchange L2 (${inst.deltaSymbol})`,
+        timestamp: new Date().toISOString(),
+      };
+      orderBookCache.set(inst.symbol, { value: snapshot, expiresAt: Date.now() + 2500 });
+      return snapshot;
+    } catch (err) {
+      return {
+        symbol: inst.symbol,
+        status: 'UPSTREAM_UNAVAILABLE',
+        bids: [],
+        asks: [],
+        source: 'Delta Exchange India',
+        timestamp: new Date().toISOString(),
+        message: err instanceof Error ? err.message : 'Unable to fetch Delta Exchange order book.',
+      };
+    } finally {
+      inFlightOrderBookFetches.delete(inst.symbol);
+    }
+  })();
+
+  inFlightOrderBookFetches.set(inst.symbol, work);
+  return work;
 }
 
 export async function fetchDeltaCandles(

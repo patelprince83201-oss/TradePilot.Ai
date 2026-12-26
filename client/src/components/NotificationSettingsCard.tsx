@@ -51,6 +51,7 @@ export function NotificationSettingsCard({
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [telegramBusy, setTelegramBusy] = useState(false);
+  const [telegramChatIdInput, setTelegramChatIdInput] = useState('');
   const [telegramStatusMsg, setTelegramStatusMsg] = useState('');
   const [telegramErrorMsg, setTelegramErrorMsg] = useState('');
   const [telegramLastFailed, setTelegramLastFailed] = useState(false);
@@ -61,6 +62,7 @@ export function NotificationSettingsCard({
       const res = await api.getNotificationPreferences();
       setPrefs(res.preferences);
       setStatus(res.channelStatus);
+      setTelegramChatIdInput(res.preferences.telegramChatId || '');
       setBrowserPerm(getBrowserNotificationPermission());
     } catch {
       // Ignore transient error
@@ -73,7 +75,10 @@ export function NotificationSettingsCard({
 
   async function updatePref(
     patch: Partial<
-      Pick<NotificationPreferences, 'emailEnabled' | 'pushEnabled' | 'inAppEnabled' | 'soundEnabled'>
+      Pick<
+        NotificationPreferences,
+        'emailEnabled' | 'pushEnabled' | 'inAppEnabled' | 'soundEnabled' | 'telegramEnabled' | 'telegramChatId'
+      >
     >
   ) {
     if (!user) {
@@ -187,6 +192,39 @@ export function NotificationSettingsCard({
     }
   }
 
+  async function handleSaveTelegramChatId(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user) {
+      onRequireAuth();
+      return;
+    }
+    setTelegramBusy(true);
+    setTelegramStatusMsg('');
+    setTelegramErrorMsg('');
+    setTelegramLastFailed(false);
+    try {
+      const cleaned = telegramChatIdInput.trim();
+      const res = await api.updateNotificationPreferences({
+        telegramChatId: cleaned ? cleaned : null,
+      });
+      setPrefs(res.preferences);
+      setStatus(res.channelStatus);
+      setTelegramChatIdInput(res.preferences.telegramChatId || '');
+      setTelegramStatusMsg(
+        cleaned
+          ? 'Your personal Telegram Chat ID has been saved.'
+          : 'Telegram Chat ID unlinked from your account.'
+      );
+    } catch (err) {
+      setTelegramLastFailed(true);
+      setTelegramErrorMsg(
+        err instanceof Error ? err.message : 'Unable to save Telegram Chat ID.'
+      );
+    } finally {
+      setTelegramBusy(false);
+    }
+  }
+
   if (!user) {
     return (
       <div className="rounded-xl border tp-border tp-surface p-5 flex items-center justify-between gap-3">
@@ -196,7 +234,7 @@ export function NotificationSettingsCard({
             Free Notification Channels
           </h3>
           <p className="text-xs tp-muted mt-0.5">
-            Sign in to configure Email, Browser Push, Sound, and In-App price alerts.
+            Sign in to configure Email, Browser Push, Telegram, Sound, and In-App price alerts.
           </p>
         </div>
         <button
@@ -211,6 +249,7 @@ export function NotificationSettingsCard({
   }
 
   const pushSupported = isWebPushSupported();
+  const canTestTelegram = user.role === 'admin' || Boolean(prefs?.telegramChatId);
 
   return (
     <div className="rounded-xl border tp-border tp-surface p-5 space-y-4">
@@ -379,9 +418,9 @@ export function NotificationSettingsCard({
       {/* Telegram Notifications */}
       <div
         data-testid="telegram-notifications-section"
-        className="rounded-lg border border-sky-500/30 bg-sky-500/5 p-3.5 space-y-2.5"
+        className="rounded-lg border border-sky-500/30 bg-sky-500/5 p-3.5 space-y-3"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-2.5">
           <div className="flex items-start gap-2.5">
             <Send className="w-4 h-4 text-sky-400 mt-0.5 shrink-0" />
             <div>
@@ -405,34 +444,71 @@ export function NotificationSettingsCard({
                 </span>
               </div>
               <p className="text-[11px] tp-muted mt-0.5">
-                Delivers triggered price alerts securely from the backend via Telegram Bot API without exposing bot credentials.
+                Automatically sends chart price alert crossings strictly to your own Telegram Chat ID from the backend (even when the browser is closed).
               </p>
             </div>
           </div>
 
-          <div className="flex flex-col items-end gap-1">
+          <div className="flex items-center gap-3">
+            <label className="inline-flex items-center gap-1.5 text-[11px] tp-muted cursor-pointer">
+              <input
+                type="checkbox"
+                aria-label="Enable Telegram Notifications"
+                checked={prefs?.telegramEnabled ?? true}
+                disabled={busy || telegramBusy}
+                onChange={(e) => void updatePref({ telegramEnabled: e.target.checked })}
+                className="w-4 h-4 accent-sky-500 cursor-pointer"
+              />
+              <span>Enabled</span>
+            </label>
             <button
               type="button"
               data-testid="test-telegram-btn"
-              disabled={telegramBusy || busy || user.role !== 'admin'}
+              disabled={telegramBusy || busy || !canTestTelegram}
               onClick={() => void handleTestTelegram()}
               title={
-                user.role === 'admin'
+                canTestTelegram
                   ? 'Send a live verification message to your configured Telegram account'
-                  : 'Admin account required to send Telegram test alerts'
+                  : 'Save your Telegram Chat ID first to test delivery'
               }
               className="tp-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-400 text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Send className="w-3.5 h-3.5" />
               {telegramBusy ? 'Testing Telegram...' : 'Test Telegram Connection'}
             </button>
-            {user.role !== 'admin' && (
-              <span className="text-[10px] font-mono tp-dim">
-                Admin role required
-              </span>
-            )}
           </div>
         </div>
+
+        <form onSubmit={handleSaveTelegramChatId} className="flex flex-wrap items-center gap-2 pt-1 border-t tp-border">
+          <label className="text-[11px] tp-muted font-medium shrink-0" htmlFor="tp-telegram-chat-id">
+            Your Telegram Chat ID:
+          </label>
+          <input
+            id="tp-telegram-chat-id"
+            data-testid="telegram-chat-id-input"
+            type="text"
+            inputMode="numeric"
+            value={telegramChatIdInput}
+            onChange={(e) => setTelegramChatIdInput(e.target.value)}
+            placeholder="Numeric ID (e.g. 123456789)"
+            className="flex-1 min-w-[180px] max-w-xs px-2.5 py-1.5 rounded-lg border tp-border tp-inset text-xs tp-text font-mono focus:outline-none focus:border-sky-500/50"
+          />
+          <button
+            type="submit"
+            data-testid="save-telegram-chat-id-btn"
+            disabled={telegramBusy || busy}
+            className="tp-press px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            Save Chat ID
+          </button>
+          <span className="text-[10px] tp-dim">
+            {prefs?.telegramChatId
+              ? 'Linked to your account'
+              : user.role === 'admin'
+                ? 'Optional override (uses server TELEGRAM_CHAT_ID if blank)'
+                : 'Get your numeric ID from @userinfobot on Telegram'}
+          </span>
+        </form>
 
         {telegramStatusMsg && (
           <div

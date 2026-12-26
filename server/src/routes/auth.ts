@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { config, getLiveEmailDeliveryConfig } from '../config.js';
+import { config, getLiveEmailDeliveryConfig, getPublicFirebaseWebConfig } from '../config.js';
 import { db } from '../db.js';
 import {
   hashPassword,
@@ -20,8 +20,10 @@ import {
 } from '../services/abuseService.js';
 import {
   createUserSession,
+  getActiveSmsProviderStatus,
   getAuthCapabilities,
   issueOtpChallenge,
+  issueSmsOtpChallenge,
   maskIdentifier,
   normalizeMobile,
   OTP_EXPIRY_SECONDS,
@@ -31,6 +33,7 @@ import {
   revokeAllUserSessions,
   revokeUserSession,
   verifyOtpChallenge,
+  verifySmsOtpChallenge,
 } from '../services/authService.js';
 import {
   FirebaseTokenError,
@@ -113,13 +116,18 @@ const mobileSendSchema = z.object({
   purpose: z.enum(['REGISTER_MOBILE', 'LOGIN_MOBILE']).default('REGISTER_MOBILE'),
 });
 
-const mobileVerifySchema = z.object({
-  mobile: z.string().trim().min(6).max(20).optional(),
-  countryCode: z.string().trim().max(6).optional(),
-  idToken: z.string().min(20, 'Firebase verification ID token is required. Manual OTP bypass is not allowed.'),
-  name: z.string().trim().min(2).max(60).optional(),
-  purpose: z.enum(['REGISTER_MOBILE', 'LOGIN_MOBILE']).default('LOGIN_MOBILE'),
-});
+const mobileVerifySchema = z
+  .object({
+    mobile: z.string().trim().min(6).max(20).optional(),
+    countryCode: z.string().trim().max(6).optional(),
+    idToken: z.string().min(20).optional(),
+    otp: z.string().trim().regex(/^\d{6}$/, 'OTP must be a 6-digit numeric code').optional(),
+    name: z.string().trim().min(2).max(60).optional(),
+    purpose: z.enum(['REGISTER_MOBILE', 'LOGIN_MOBILE']).default('LOGIN_MOBILE'),
+  })
+  .refine((data) => Boolean(data.idToken || data.otp), {
+    message: 'Verification OTP or Firebase verification ID token is required.',
+  });
 
 const completeMobileRegSchema = z.object({
   verificationToken: z.string().min(10),
@@ -153,11 +161,16 @@ const linkMobileSendSchema = z.object({
   countryCode: z.string().trim().max(6).optional(),
 });
 
-const linkMobileVerifySchema = z.object({
-  mobile: z.string().trim().min(6).max(20).optional(),
-  countryCode: z.string().trim().max(6).optional(),
-  idToken: z.string().min(20, 'Firebase verification ID token is required.'),
-});
+const linkMobileVerifySchema = z
+  .object({
+    mobile: z.string().trim().min(6).max(20).optional(),
+    countryCode: z.string().trim().max(6).optional(),
+    idToken: z.string().min(20).optional(),
+    otp: z.string().trim().regex(/^\d{6}$/, 'OTP must be a 6-digit numeric code').optional(),
+  })
+  .refine((data) => Boolean(data.idToken || data.otp), {
+    message: 'Verification OTP or Firebase verification ID token is required.',
+  });
 
 function parseAuthMethods(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -184,19 +197,65 @@ function isLoginEligibleUser(row: {
   return Boolean(row.email_verified || row.mobile_verified);
 }
 
+function buildSessionCookieOptions(
+  req: import('express').Request,
+  res?: import('express').Response,
+  rememberMe = true,
+  ttlSeconds?: number
+): import('express').CookieOptions {
+  void res;
+  const originHeader = req.get('origin');
+  const hostHeader = req.get('host');
+  let isCrossSite = false;
+  if (originHeader && hostHeader) {
+    try {
+      isCrossSite = new URL(originHeader).host.toLowerCase() !== hostHeader.toLowerCase();
+    } catch {
+      isCrossSite = false;
+    }
+  }
+  const isHttps =
+    req.secure ||
+    req.get('x-forwarded-proto') === 'https' ||
+    config.security.enforceHttps ||
+    process.env.NODE_ENV === 'production';
+  const sameSite: 'none' | 'lax' = isCrossSite && isHttps ? 'none' : 'lax';
+  return {
+    httpOnly: true,
+    sameSite,
+    secure: sameSite === 'none' ? true : isHttps,
+    ...(rememberMe ? { maxAge: (ttlSeconds ?? 30 * 24 * 60 * 60) * 1000 } : {}),
+    path: '/',
+  };
+}
+
 function setSessionCookie(
   res: import('express').Response,
   token: string,
   rememberMe = true,
   ttlSeconds?: number
 ) {
-  res.cookie('tp_session', token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: config.security.enforceHttps || process.env.NODE_ENV === 'production',
-    ...(rememberMe ? { maxAge: (ttlSeconds ?? 30 * 24 * 60 * 60) * 1000 } : {}),
-    path: '/',
-  });
+  const req = res.req;
+  const opts = req
+    ? buildSessionCookieOptions(req, res, rememberMe, ttlSeconds)
+    : {
+        httpOnly: true,
+        sameSite: 'lax' as const,
+        secure: config.security.enforceHttps || process.env.NODE_ENV === 'production',
+        ...(rememberMe ? { maxAge: (ttlSeconds ?? 30 * 24 * 60 * 60) * 1000 } : {}),
+        path: '/',
+      };
+  res.cookie('tp_session', token, opts);
+}
+
+function clearSessionCookie(res: import('express').Response) {
+  const req = res.req;
+  if (req) {
+    const { maxAge: _omit, ...clearOpts } = buildSessionCookieOptions(req, res, false);
+    res.clearCookie('tp_session', clearOpts);
+  } else {
+    res.clearCookie('tp_session', { path: '/' });
+  }
 }
 
 function seedDefaultWatchlist(userId: string) {
@@ -297,10 +356,13 @@ function getOtpDeliveryErrorStatus(msg: string): number {
   if (
     msg.includes('not configured') ||
     msg.includes('disabled on this server') ||
+    msg.includes('disabled on the server') ||
     msg.includes('EMAIL_FROM') ||
     msg.includes('SMTP_') ||
     msg.includes('RESEND_API_KEY') ||
     msg.includes('FIREBASE_') ||
+    msg.includes('TWILIO_') ||
+    msg.includes('MSG91_') ||
     msg.includes('not verified') ||
     msg.includes('sandbox sender')
   ) {
@@ -945,15 +1007,15 @@ authRouter.post('/email/complete-register', registerCompleteLimiter, (req, res) 
 });
 
 // ==========================================
-// OPTION B: FIREBASE PHONE SMS OTP REGISTRATION & LOGIN
+// OPTION B: REAL SMS PHONE OTP REGISTRATION & LOGIN (Firebase / Twilio / MSG91)
 // ==========================================
 async function handleFirebaseMobileInit(req: import('express').Request, res: import('express').Response) {
-  const fbStatus = getFirebaseAdminConfigStatus();
-  if (!fbStatus.configured) {
+  const smsStatus = getActiveSmsProviderStatus();
+  if (!smsStatus.configured || smsStatus.provider === 'none') {
     res.status(503).json({
       error:
-        fbStatus.reason ||
-        'Firebase Phone authentication is not configured on the server. Set FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY.',
+        smsStatus.reason ||
+        'SMS Phone authentication is not configured on the server. Configure Firebase Phone Auth, Twilio, or MSG91.',
       code: 'FIREBASE_NOT_CONFIGURED',
     });
     return;
@@ -1014,7 +1076,28 @@ async function handleFirebaseMobileInit(req: import('express').Request, res: imp
 
   try {
     const meta = getReqClientMeta(req);
-    const init = recordFirebasePhoneInit({
+    if (smsStatus.provider === 'firebase') {
+      const init = recordFirebasePhoneInit({
+        mobile,
+        purpose: parsed.data.purpose,
+        userId: existing?.id ?? null,
+        ...meta,
+      });
+      res.json({
+        ok: true,
+        provider: 'firebase',
+        mobile,
+        expiresAt: init.expiresAt,
+        expiresInSeconds: init.expiresInSeconds,
+        cooldownSeconds: init.cooldownSeconds,
+        deliveryMode: 'FIREBASE_PHONE',
+        firebaseWebConfig: getPublicFirebaseWebConfig(),
+        message: 'Mobile validated. Sending SMS OTP via Firebase Phone Authentication.',
+      });
+      return;
+    }
+
+    const issued = await issueSmsOtpChallenge({
       mobile,
       purpose: parsed.data.purpose,
       userId: existing?.id ?? null,
@@ -1022,13 +1105,13 @@ async function handleFirebaseMobileInit(req: import('express').Request, res: imp
     });
     res.json({
       ok: true,
-      provider: 'firebase',
+      provider: issued.provider,
       mobile,
-      expiresAt: init.expiresAt,
-      expiresInSeconds: init.expiresInSeconds,
-      cooldownSeconds: init.cooldownSeconds,
-      deliveryMode: 'FIREBASE_PHONE',
-      message: 'Mobile validated. Sending SMS OTP via Firebase Phone Authentication.',
+      expiresAt: issued.expiresAt,
+      expiresInSeconds: issued.expiresInSeconds,
+      cooldownSeconds: issued.cooldownSeconds,
+      deliveryMode: issued.deliveryMode,
+      message: `SMS OTP sent to ${mobile}. Enter the 6-digit verification code.`,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to initiate SMS OTP.';
@@ -1043,7 +1126,7 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
   const parsed = mobileVerifySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
-      error: parsed.error.issues[0]?.message || 'Valid Firebase verification ID token is required.',
+      error: parsed.error.issues[0]?.message || 'Valid OTP or verification token is required.',
     });
     return;
   }
@@ -1058,29 +1141,62 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
   }
 
   const meta = getReqClientMeta(req);
+  const smsStatus = getActiveSmsProviderStatus();
   let verifiedPhone: string;
-  let firebaseUid: string;
-  try {
-    const verified = await verifyFirebasePhoneIdToken({
-      idToken: parsed.data.idToken,
-      expectedMobile: requestedMobile,
-    });
-    verifiedPhone = normalizeMobile(verified.phoneNumber) || verified.phoneNumber;
-    firebaseUid = verified.uid;
-  } catch (err) {
-    if (err instanceof FirebaseTokenError) {
-      recordSecurityAudit({
-        eventType: 'FIREBASE_PHONE_VERIFY_FAILED',
-        identifierMasked: requestedMobile ? maskIdentifier('mobile', requestedMobile) : 'unknown',
-        ...meta,
-        success: false,
-        detail: `${err.code}: ${err.message}`,
+  let authMethodTag = 'mobile_otp';
+  let detailTag = 'SMS OTP';
+
+  if (parsed.data.idToken) {
+    try {
+      const verified = await verifyFirebasePhoneIdToken({
+        idToken: parsed.data.idToken,
+        expectedMobile: requestedMobile,
       });
-      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      verifiedPhone = normalizeMobile(verified.phoneNumber) || verified.phoneNumber;
+      authMethodTag = 'firebase_phone';
+      detailTag = `Firebase Phone OTP (uid=${verified.uid.slice(0, 8)})`;
+    } catch (err) {
+      if (err instanceof FirebaseTokenError) {
+        recordSecurityAudit({
+          eventType: 'FIREBASE_PHONE_VERIFY_FAILED',
+          identifierMasked: requestedMobile ? maskIdentifier('mobile', requestedMobile) : 'unknown',
+          ...meta,
+          success: false,
+          detail: `${err.code}: ${err.message}`,
+        });
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(401).json({ error: 'Firebase phone verification failed.' });
       return;
     }
-    res.status(401).json({ error: 'Firebase phone verification failed.' });
-    return;
+  } else {
+    if (smsStatus.provider === 'firebase' || smsStatus.provider === 'none') {
+      res.status(400).json({
+        error: 'Firebase verification ID token is required. Manual OTP bypass is not allowed.',
+        code: 'FIREBASE_TOKEN_REQUIRED',
+      });
+      return;
+    }
+    if (!requestedMobile) {
+      res.status(400).json({ error: 'Mobile number is required to verify SMS OTP.' });
+      return;
+    }
+    try {
+      const verified = verifySmsOtpChallenge({
+        mobile: requestedMobile,
+        purpose: parsed.data.purpose,
+        otp: parsed.data.otp!,
+        ...meta,
+      });
+      verifiedPhone = verified.mobile;
+      detailTag = `${smsStatus.provider.toUpperCase()} SMS OTP`;
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'SMS OTP verification failed.',
+      });
+      return;
+    }
   }
 
   const existing = db
@@ -1116,7 +1232,7 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
       identifierMasked: maskIdentifier('mobile', verifiedPhone),
       ...meta,
       success: true,
-      detail: `Firebase phone OTP verified for registration (uid=${firebaseUid.slice(0, 8)})`,
+      detail: `${detailTag} verified for registration`,
     });
     res.json({ ok: true, verificationToken, mobile: verifiedPhone });
     return;
@@ -1134,7 +1250,7 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
     }
 
     const mergedMobileMethods = mergeAuthMethods(existing.authentication_methods, [
-      'firebase_phone',
+      authMethodTag,
       'mobile_otp',
     ]);
     const nextMobileRole = resolveOwnerRole({
@@ -1158,11 +1274,11 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
     });
     recordSecurityAudit({
       userId: existing.id,
-      eventType: 'LOGIN_MOBILE_FIREBASE',
+      eventType: authMethodTag === 'firebase_phone' ? 'LOGIN_MOBILE_FIREBASE' : 'LOGIN_MOBILE_SMS',
       identifierMasked: maskIdentifier('mobile', verifiedPhone),
       ...meta,
       success: true,
-      detail: `Firebase Phone OTP login succeeded (uid=${firebaseUid.slice(0, 8)})`,
+      detail: `${detailTag} login succeeded`,
     });
     setSessionCookie(res, token);
     res.json({
@@ -1188,7 +1304,7 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
   if (matchesConfiguredOwnerPhone(verifiedPhone, true)) {
     const consolidatedOwnerId = consolidateVerifiedOwnerCredential({
       verifiedMobile: verifiedPhone,
-      authMethods: ['firebase_phone', 'mobile_otp'],
+      authMethods: [authMethodTag, 'mobile_otp'],
     });
     if (consolidatedOwnerId) {
       ensurePaperAccount(consolidatedOwnerId);
@@ -1206,7 +1322,7 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
         identifierMasked: maskIdentifier('mobile', verifiedPhone),
         ...meta,
         success: true,
-        detail: 'Owner Firebase-verified mobile consolidated into existing owner admin account',
+        detail: 'Owner verified mobile consolidated into existing owner admin account',
       });
       setSessionCookie(res, token);
       res.json({
@@ -1250,7 +1366,7 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
       verifiedPhone,
       parsed.data.name || `Trader ${verifiedPhone.slice(-4)}`,
       mobileLoginRole,
-      JSON.stringify(['firebase_phone', 'mobile_otp']),
+      JSON.stringify([authMethodTag, 'mobile_otp']),
       risk.abuseStatus,
       risk.riskScore,
       JSON.stringify(risk.reasons),
@@ -1279,11 +1395,11 @@ async function handleFirebaseMobileVerify(req: import('express').Request, res: i
   });
   recordSecurityAudit({
     userId: newUserId,
-    eventType: 'REGISTER_MOBILE_FIREBASE',
+    eventType: authMethodTag === 'firebase_phone' ? 'REGISTER_MOBILE_FIREBASE' : 'REGISTER_MOBILE_SMS',
     identifierMasked: maskIdentifier('mobile', verifiedPhone),
     ...meta,
     success: true,
-    detail: `New ${mobileLoginRole.toUpperCase()} account created via Firebase Phone OTP`,
+    detail: `New ${mobileLoginRole.toUpperCase()} account created via ${detailTag}`,
   });
   setSessionCookie(res, token);
   res.status(201).json({
@@ -1675,7 +1791,27 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
 
   try {
     if (parsed.data.channel === 'mobile') {
-      const init = recordFirebasePhoneInit({
+      const smsStatus = getActiveSmsProviderStatus();
+      if (smsStatus.provider === 'firebase') {
+        const init = recordFirebasePhoneInit({
+          mobile: identifier,
+          purpose: 'RESET_PASSWORD',
+          userId: user.id,
+          ...meta,
+        });
+        res.json({
+          ok: true,
+          provider: 'firebase',
+          expiresAt: init.expiresAt,
+          expiresInSeconds: init.expiresInSeconds,
+          cooldownSeconds: init.cooldownSeconds,
+          deliveryMode: 'FIREBASE_PHONE',
+          firebaseWebConfig: getPublicFirebaseWebConfig(),
+        });
+        return;
+      }
+
+      const issued = await issueSmsOtpChallenge({
         mobile: identifier,
         purpose: 'RESET_PASSWORD',
         userId: user.id,
@@ -1683,11 +1819,11 @@ authRouter.post('/forgot-password/send-otp', authStrictLimiter, async (req, res)
       });
       res.json({
         ok: true,
-        provider: 'firebase',
-        expiresAt: init.expiresAt,
-        expiresInSeconds: init.expiresInSeconds,
-        cooldownSeconds: init.cooldownSeconds,
-        deliveryMode: 'FIREBASE_PHONE',
+        provider: issued.provider,
+        expiresAt: issued.expiresAt,
+        expiresInSeconds: issued.expiresInSeconds,
+        cooldownSeconds: issued.cooldownSeconds,
+        deliveryMode: issued.deliveryMode,
       });
       return;
     }
@@ -1727,15 +1863,20 @@ authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) =>
 
   let identifier = parsed.data.identifier.trim().toLowerCase();
   if (parsed.data.channel === 'mobile') {
-    if (!getAuthCapabilities().smsOtpEnabled) {
+    const smsStatus = getActiveSmsProviderStatus();
+    if (!smsStatus.configured || smsStatus.provider === 'none') {
       res.status(503).json({
-        error: 'Firebase Phone OTP is not configured on this server. Please reset your password via Email OTP.',
+        error: smsStatus.reason || 'SMS Phone OTP is not configured on this server. Please reset your password via Email OTP.',
         code: 'FIREBASE_NOT_CONFIGURED',
       });
       return;
     }
-    if (!parsed.data.idToken) {
+    if (smsStatus.provider === 'firebase' && !parsed.data.idToken) {
       res.status(400).json({ error: 'Firebase verification ID token is required for phone reset.' });
+      return;
+    }
+    if (smsStatus.provider !== 'firebase' && !parsed.data.idToken && !parsed.data.otp) {
+      res.status(400).json({ error: '6-digit SMS OTP is required for phone reset.' });
       return;
     }
     const norm = normalizeMobile(identifier, parsed.data.countryCode || '+91');
@@ -1798,10 +1939,20 @@ authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) =>
   const meta = getReqClientMeta(req);
   try {
     if (parsed.data.channel === 'mobile') {
-      await verifyFirebasePhoneIdToken({
-        idToken: parsed.data.idToken!,
-        expectedMobile: identifier,
-      });
+      if (parsed.data.idToken) {
+        await verifyFirebasePhoneIdToken({
+          idToken: parsed.data.idToken,
+          expectedMobile: identifier,
+        });
+      } else {
+        verifySmsOtpChallenge({
+          mobile: identifier,
+          purpose: 'RESET_PASSWORD',
+          otp: parsed.data.otp!,
+          userId: user.id,
+          ...meta,
+        });
+      }
     } else {
       verifyOtpChallenge({
         channel: 'email',
@@ -1826,7 +1977,7 @@ authRouter.post('/forgot-password/reset', authStrictLimiter, async (req, res) =>
 
   // Revoke all existing sessions upon password reset
   revokeAllUserSessions(user.id);
-  res.clearCookie('tp_session', { path: '/' });
+  clearSessionCookie(res);
 
   recordSecurityAudit({
     userId: user.id,
@@ -1971,7 +2122,27 @@ authRouter.post('/link/mobile/send-otp', requireAuth, otpSendLimiter, async (req
   }
 
   try {
-    const init = recordFirebasePhoneInit({
+    const smsStatus = getActiveSmsProviderStatus();
+    if (smsStatus.provider === 'firebase') {
+      const init = recordFirebasePhoneInit({
+        mobile,
+        purpose: 'LINK_MOBILE',
+        userId: req.user!.userId,
+        ...getReqClientMeta(req),
+      });
+      res.json({
+        ok: true,
+        provider: 'firebase',
+        mobile,
+        expiresAt: init.expiresAt,
+        expiresInSeconds: init.expiresInSeconds,
+        cooldownSeconds: init.cooldownSeconds,
+        deliveryMode: 'FIREBASE_PHONE',
+        firebaseWebConfig: getPublicFirebaseWebConfig(),
+      });
+      return;
+    }
+    const issued = await issueSmsOtpChallenge({
       mobile,
       purpose: 'LINK_MOBILE',
       userId: req.user!.userId,
@@ -1979,12 +2150,12 @@ authRouter.post('/link/mobile/send-otp', requireAuth, otpSendLimiter, async (req
     });
     res.json({
       ok: true,
-      provider: 'firebase',
+      provider: issued.provider,
       mobile,
-      expiresAt: init.expiresAt,
-      expiresInSeconds: init.expiresInSeconds,
-      cooldownSeconds: init.cooldownSeconds,
-      deliveryMode: 'FIREBASE_PHONE',
+      expiresAt: issued.expiresAt,
+      expiresInSeconds: issued.expiresInSeconds,
+      cooldownSeconds: issued.cooldownSeconds,
+      deliveryMode: issued.deliveryMode,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to send mobile OTP.';
@@ -2015,13 +2186,28 @@ authRouter.post('/link/mobile/verify', requireAuth, authStrictLimiter, async (re
   }
 
   const meta = getReqClientMeta(req);
+  const smsStatus = getActiveSmsProviderStatus();
   let verifiedPhone: string;
   try {
-    const verified = await verifyFirebasePhoneIdToken({
-      idToken: parsed.data.idToken,
-      expectedMobile: requestedMobile,
-    });
-    verifiedPhone = normalizeMobile(verified.phoneNumber) || verified.phoneNumber;
+    if (parsed.data.idToken) {
+      const verified = await verifyFirebasePhoneIdToken({
+        idToken: parsed.data.idToken,
+        expectedMobile: requestedMobile,
+      });
+      verifiedPhone = normalizeMobile(verified.phoneNumber) || verified.phoneNumber;
+    } else if (smsStatus.provider !== 'firebase' && requestedMobile && parsed.data.otp) {
+      const verified = verifySmsOtpChallenge({
+        mobile: requestedMobile,
+        purpose: 'LINK_MOBILE',
+        otp: parsed.data.otp,
+        userId: req.user!.userId,
+        ...meta,
+      });
+      verifiedPhone = verified.mobile;
+    } else {
+      res.status(400).json({ error: 'Valid Firebase verification ID token or SMS OTP is required.' });
+      return;
+    }
   } catch (err) {
     const status = err instanceof FirebaseTokenError ? err.statusCode : 400;
     res.status(status).json({ error: err instanceof Error ? err.message : 'Mobile verification failed.' });
@@ -2187,7 +2373,7 @@ authRouter.post('/logout', (req: AuthenticatedRequest, res) => {
       detail: 'User signed out and session revoked',
     });
   }
-  res.clearCookie('tp_session', { path: '/' });
+  clearSessionCookie(res);
   res.json({ ok: true });
 });
 
@@ -2201,7 +2387,7 @@ authRouter.post('/logout-all', requireAuth, (req: AuthenticatedRequest, res) => 
     success: true,
     detail: 'All active sessions revoked by user',
   });
-  res.clearCookie('tp_session', { path: '/' });
+  clearSessionCookie(res);
   res.json({ ok: true });
 });
 

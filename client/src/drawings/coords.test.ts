@@ -9,7 +9,7 @@ import {
 import { requiredPointsForTool, type ChartDrawing } from './types.ts';
 import { validateAiTradeGeometry } from './aiLevelsValidation.ts';
 import { resolveNonOverlappingLabelPositions } from './aiLabelsLayout.ts';
-import { resolveAiBoxSpanX, formatLevelPrice } from './aiLevelsPrimitive.ts';
+import { AiLevelsPrimitive, resolveAiBoxSpanX, formatLevelPrice } from './aiLevelsPrimitive.ts';
 import {
   formatAlertPriceText,
   getAlertHandleCenter,
@@ -455,5 +455,102 @@ describe('AI Trade Geometry & Risk/Reward Validation', () => {
     assert.equal(snapAlertPriceToTick(1506.923, 0.05), 1506.9);
     assert.equal(formatAlertPriceText(95123.5, 0.5), '95123.50');
     assert.equal(formatAlertPriceText(0.004017, 1e-7), '0.0040170');
+  });
+
+  it('renders TP1, TP2, ENTRY and SL natively via priceAxisViews for both BUY and SELL setups', () => {
+    const primitive = new AiLevelsPrimitive();
+    const mockSeries = {
+      priceToCoordinate: (p: number) => 500 - (p - 45000) * 0.1,
+    } as unknown as import('lightweight-charts').ISeriesApi<'Candlestick'>;
+
+    primitive.attached({
+      chart: {} as import('lightweight-charts').IChartApi,
+      series: mockSeries,
+      requestUpdate: () => {},
+    });
+
+    const baseAi = {
+      symbol: 'BTCUSDT',
+      timeframe: '1h' as const,
+      mode: 'QUANTITATIVE_ENGINE' as const,
+      setupType: 'Breakout',
+      trendDirection: 'BULLISH' as const,
+      entryZone: null,
+      target3: null,
+      riskAmount: 500,
+      rewardAmount: 1000,
+      riskRewardRatio: 2,
+      aiConfidenceScore: 72,
+      volatilityRegime: 'NORMAL' as const,
+      confidenceExplanation: 'Test',
+      reasoning: [],
+      supportingIndicators: [],
+      riskNotes: [],
+      generatedAt: new Date().toISOString(),
+      disclaimer: 'Analysis only',
+    };
+
+    // BUY (LONG) setup
+    primitive.setState({
+      visible: true,
+      showLevels: true,
+      showTp1: true,
+      showTp2: true,
+      showSl: true,
+      showBoxes: true,
+      currency: 'USD',
+      tickSize: 0.5,
+      analysis: {
+        ...baseAi,
+        signal: 'LONG',
+        direction: 'LONG',
+        entry: 48000,
+        entryPrice: 48000,
+        stopLoss: 47500,
+        target1: 49000,
+        target2: 49500,
+      },
+    });
+    const buyLabels = primitive.priceAxisViews().map((v) => ({
+      text: v.text(),
+      bg: v.backColor(),
+      vis: v.visible?.() ?? true,
+    }));
+    assert.deepEqual(buyLabels, [
+      { text: 'TP2 $49500.00', bg: '#16A34A', vis: true },
+      { text: 'TP1 $49000.00', bg: '#10B981', vis: true },
+      { text: 'ENTRY $48000.00', bg: '#0284C7', vis: true },
+      { text: 'SL $47500.00', bg: '#EF4444', vis: true },
+    ]);
+
+    // SELL (SHORT) setup
+    primitive.setState({
+      visible: true,
+      showLevels: true,
+      showTp1: true,
+      showTp2: true,
+      showSl: true,
+      showBoxes: true,
+      currency: 'USD',
+      tickSize: 0.5,
+      analysis: {
+        ...baseAi,
+        signal: 'SHORT',
+        direction: 'SHORT',
+        trendDirection: 'BEARISH',
+        entry: 48000,
+        entryPrice: 48000,
+        stopLoss: 48500,
+        target1: 47000,
+        target2: 46500,
+      },
+    });
+    const sellLabels = primitive.priceAxisViews().map((v) => v.text());
+    assert.deepEqual(sellLabels, [
+      'TP2 $46500.00',
+      'TP1 $47000.00',
+      'ENTRY $48000.00',
+      'SL $48500.00',
+    ]);
   });
 });

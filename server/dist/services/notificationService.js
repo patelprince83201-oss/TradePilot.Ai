@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { config } from '../config.js';
+import { config, getLiveTelegramConfig } from '../config.js';
 import { db } from '../db.js';
 import { getAuthCapabilities, sendTransactionalEmail } from './authService.js';
 import { logStructured } from './monitoring.js';
@@ -8,6 +8,11 @@ import { getOrCreateVapidKeys, sendWebPushNotification } from './webPushService.
 let realtimeNotificationDispatcher = null;
 export function setRealtimeNotificationDispatcher(dispatcher) {
     realtimeNotificationDispatcher = dispatcher;
+}
+export function emitRealtimeNotification(userId, payload) {
+    if (realtimeNotificationDispatcher) {
+        realtimeNotificationDispatcher(userId, payload);
+    }
 }
 export function resolveAuthenticatedUserContact(userId) {
     const row = db
@@ -46,7 +51,7 @@ export function resolveAuthenticatedUserContact(userId) {
 }
 export function getOrCreateNotificationPreferences(userId) {
     const row = db
-        .prepare('SELECT email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, updated_at FROM notification_preferences WHERE user_id = ?')
+        .prepare('SELECT email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, telegram_enabled, telegram_chat_id, updated_at FROM notification_preferences WHERE user_id = ?')
         .get(userId);
     if (row) {
         return {
@@ -55,24 +60,31 @@ export function getOrCreateNotificationPreferences(userId) {
             inAppEnabled: row.in_app_enabled === 1,
             soundEnabled: row.sound_enabled === 1,
             smsEnabled: row.sms_enabled === 1,
+            telegramEnabled: row.telegram_enabled !== 0,
+            telegramChatId: row.telegram_chat_id?.trim() || null,
             updatedAt: row.updated_at,
         };
     }
     const now = new Date().toISOString();
     db.prepare(`INSERT OR IGNORE INTO notification_preferences (
-       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, updated_at
-     ) VALUES (?, 1, 1, 1, 1, 0, ?)`).run(userId, now);
+       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, telegram_enabled, telegram_chat_id, updated_at
+     ) VALUES (?, 1, 1, 1, 1, 0, 1, NULL, ?)`).run(userId, now);
     return {
         emailEnabled: true,
         pushEnabled: true,
         inAppEnabled: true,
         soundEnabled: true,
         smsEnabled: false,
+        telegramEnabled: true,
+        telegramChatId: null,
         updatedAt: now,
     };
 }
 export function updateNotificationPreferences(userId, patch) {
     const current = getOrCreateNotificationPreferences(userId);
+    const nextChatId = patch.telegramChatId !== undefined
+        ? patch.telegramChatId?.trim() || null
+        : current.telegramChatId;
     const next = {
         emailEnabled: patch.emailEnabled ?? current.emailEnabled,
         pushEnabled: patch.pushEnabled ?? current.pushEnabled,
@@ -80,18 +92,22 @@ export function updateNotificationPreferences(userId, patch) {
         soundEnabled: patch.soundEnabled ?? current.soundEnabled,
         // Keep SMS disabled unless an external SMS provider is configured
         smsEnabled: false,
+        telegramEnabled: patch.telegramEnabled ?? current.telegramEnabled,
+        telegramChatId: nextChatId,
         updatedAt: new Date().toISOString(),
     };
     db.prepare(`INSERT INTO notification_preferences (
-       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, telegram_enabled, telegram_chat_id, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET
        email_enabled = excluded.email_enabled,
        push_enabled = excluded.push_enabled,
        in_app_enabled = excluded.in_app_enabled,
        sound_enabled = excluded.sound_enabled,
        sms_enabled = excluded.sms_enabled,
-       updated_at = excluded.updated_at`).run(userId, next.emailEnabled ? 1 : 0, next.pushEnabled ? 1 : 0, next.inAppEnabled ? 1 : 0, next.soundEnabled ? 1 : 0, 0, next.updatedAt);
+       telegram_enabled = excluded.telegram_enabled,
+       telegram_chat_id = excluded.telegram_chat_id,
+       updated_at = excluded.updated_at`).run(userId, next.emailEnabled ? 1 : 0, next.pushEnabled ? 1 : 0, next.inAppEnabled ? 1 : 0, next.soundEnabled ? 1 : 0, 0, next.telegramEnabled ? 1 : 0, next.telegramChatId, next.updatedAt);
     return next;
 }
 export function savePushSubscription(params) {
@@ -194,6 +210,9 @@ export function getNotificationChannelStatus(userId) {
         .get(userId);
     const vapid = getOrCreateVapidKeys();
     const telegramStatus = getTelegramStatus();
+    const prefs = getOrCreateNotificationPreferences(userId);
+    const isAdmin = contact.role.toLowerCase() === 'admin';
+    const hasUserChatId = Boolean(prefs.telegramChatId || (isAdmin && getLiveTelegramConfig().chatId));
     return {
         identifiedEmail: contact.targetEmail,
         emailVerified: contact.emailVerified,
@@ -203,7 +222,9 @@ export function getNotificationChannelStatus(userId) {
         freeEmailDailyLimit: config.notifications.freeEmailDailyLimit,
         pushConfigured: Boolean(vapid.publicKey),
         pushSubscriptionCount: subRow.cnt,
-        telegramConfigured: telegramStatus.configured,
+        telegramBotConfigured: telegramStatus.botConfigured,
+        telegramUserLinked: hasUserChatId,
+        telegramConfigured: telegramStatus.botConfigured && hasUserChatId,
         smsAvailable: false,
         smsNotice: 'Optional SMS alerts require connecting an external SMS provider (such as Twilio or MSG91). Email, Browser Push, Sound, and In-App alerts work free out of the box.',
     };
@@ -429,12 +450,18 @@ export async function dispatchNotificationForEvent(evt, options) {
     else if (!prefs.pushEnabled) {
         channelSummary.push = 'disabled_by_user';
     }
-    // 4. Telegram Bot Notification (strictly for the owner admin account when configured on backend)
+    // 4. Per-User Telegram Bot Notification (strictly to THIS user's configured Telegram Chat ID; admin fallback only for owner admin)
+    const isAdminOwner = contact.role.toLowerCase() === 'admin';
+    const resolvedChatId = prefs.telegramChatId || (isAdminOwner ? getLiveTelegramConfig().chatId : '');
     if (!options?.isTest &&
-        contact.role.toLowerCase() === 'admin' &&
-        getTelegramStatus().configured &&
+        prefs.telegramEnabled &&
+        resolvedChatId &&
+        getTelegramStatus().botConfigured &&
         claimDeliveryChannel(evt.userId, evt.id, 'telegram')) {
-        const tgRes = await sendPriceAlertToTelegram(evt);
+        const tgRes = await sendPriceAlertToTelegram(evt, {
+            chatId: resolvedChatId,
+            allowGlobalAdminFallback: isAdminOwner,
+        });
         if (tgRes.ok) {
             channelSummary.telegram = 'sent';
             updateDeliveryStatus(evt.id, 'telegram', 'sent', 'Delivered via Telegram Bot API');
@@ -443,6 +470,12 @@ export async function dispatchNotificationForEvent(evt, options) {
             channelSummary.telegram = 'failed';
             updateDeliveryStatus(evt.id, 'telegram', 'failed', tgRes.error || 'Telegram delivery failed');
         }
+    }
+    else if (!options?.isTest && prefs.telegramEnabled && !resolvedChatId) {
+        channelSummary.telegram = 'skipped_no_telegram_chat_id';
+    }
+    else if (!options?.isTest && !prefs.telegramEnabled) {
+        channelSummary.telegram = 'disabled_by_user';
     }
     // Persist final channel summary on the in-app notification row & broadcast via WebSocket
     if (createdNotification) {

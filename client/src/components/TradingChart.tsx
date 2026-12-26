@@ -80,6 +80,7 @@ import type {
   HistoricalRangePreset,
   MarketInstrument,
   OhlcvBar,
+  QuoteSnapshot,
   SavedChartLayout,
   Timeframe,
 } from '../types';
@@ -89,6 +90,7 @@ import { DrawingSettings } from './DrawingSettings';
 import { DrawingToolbar } from './DrawingToolbar';
 import { IndicatorPane } from './IndicatorPane';
 import { IndicatorsManagerModal } from './IndicatorsManagerModal';
+import { TopCoinsSlider } from './TopCoinsSlider';
 
 interface TradingChartProps {
   symbol: string;
@@ -146,6 +148,9 @@ interface TradingChartProps {
   } | null;
   onSaveSymbolAlert?: (threshold: number, referencePrice?: number) => Promise<void>;
   onClearSymbolAlert?: () => Promise<void>;
+  quotesMap?: Record<string, QuoteSnapshot>;
+  showInrForCrypto?: boolean;
+  onSelectSymbolFromSlider?: (symbol: string) => void;
 }
 
 const DEFAULT_STYLE: DrawingStyle = {
@@ -231,13 +236,15 @@ export const TradingChart = memo(function TradingChart({
   activeSymbolAlert = null,
   onSaveSymbolAlert,
   onClearSymbolAlert,
+  quotesMap = {},
+  showInrForCrypto = false,
+  onSelectSymbolFromSlider,
 }: TradingChartProps) {
   const { resolved } = useTheme();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLDivElement | null>(null);
   const chartCanvasWrapRef = useRef<HTMLDivElement | null>(null);
   const crosshairHudRef = useRef<HTMLDivElement | null>(null);
-  const rightLabelsRailRef = useRef<HTMLDivElement | null>(null);
   const lastUpdatedSpanRef = useRef<HTMLSpanElement | null>(null);
 
   const chartRef = useRef<IChartApi | null>(null);
@@ -257,7 +264,6 @@ export const TradingChart = memo(function TradingChart({
     sl: IPriceLine | null;
   }>({ entry: null, tp1: null, tp2: null, sl: null });
   const lastAiScaleKeyRef = useRef<string>('');
-  const lastRightLabelsSigRef = useRef<string>('');
   const barsRef = useRef<OhlcvBar[]>([]);
   const barByTimeRef = useRef<Map<number, OhlcvBar>>(new Map());
   const hasRealVolumeRef = useRef<boolean>(false);
@@ -549,56 +555,6 @@ export const TradingChart = memo(function TradingChart({
 
     const vpPrimitive = new VolumeProfilePrimitive();
     const aiPrimitive = new AiLevelsPrimitive();
-    aiPrimitive.setOnRightLabelsUpdate((labels) => {
-      const rail = rightLabelsRailRef.current;
-      if (!rail) return;
-      const sig = labels
-        .map((item) => `${item.id}:${Math.round(item.lineY)}:${item.displayY}:${item.priceText}`)
-        .join('|');
-      if (lastRightLabelsSigRef.current === sig) return;
-      lastRightLabelsSigRef.current = sig;
-      rail.replaceChildren();
-      for (const item of labels) {
-        const tick = document.createElement('div');
-        tick.style.position = 'absolute';
-        tick.style.left = '0px';
-        tick.style.top = `${Math.round(item.lineY)}px`;
-        tick.style.width = '10px';
-        tick.style.height = '1px';
-        tick.style.backgroundColor = item.color;
-        rail.appendChild(tick);
-
-        const pill = document.createElement('div');
-        pill.dataset.aiLabelId = item.id;
-        pill.style.position = 'absolute';
-        pill.style.left = '8px';
-        pill.style.right = '6px';
-        pill.style.top = `${item.displayY}px`;
-        pill.style.height = `${item.pillHeight}px`;
-        pill.style.backgroundColor = item.color;
-        pill.style.color = '#FFFFFF';
-        pill.style.borderRadius = '4px';
-        pill.style.padding = '0 6px';
-        pill.style.display = 'flex';
-        pill.style.alignItems = 'center';
-        pill.style.justifyContent = 'space-between';
-        pill.style.gap = '4px';
-        pill.style.fontFamily = 'JetBrains Mono, monospace';
-        pill.style.fontSize = '10px';
-        pill.style.fontWeight = '700';
-        pill.style.lineHeight = '1';
-        pill.style.whiteSpace = 'nowrap';
-        pill.style.boxShadow = '0 1px 4px rgba(0,0,0,0.35)';
-
-        const nameSpan = document.createElement('span');
-        nameSpan.textContent = item.label;
-        const priceSpan = document.createElement('span');
-        priceSpan.textContent = item.priceText;
-        pill.appendChild(nameSpan);
-        pill.appendChild(priceSpan);
-        rail.appendChild(pill);
-      }
-    });
     const drawingsPrimitive = new DrawingsSeriesPrimitive();
     const alertPrimitive = new AlertLinePrimitive();
     candleSeries.attachPrimitive(vpPrimitive);
@@ -616,7 +572,6 @@ export const TradingChart = memo(function TradingChart({
     overlaySeriesMapRef.current.clear();
     overlaySigMapRef.current.clear();
     lastOverlayDatasetVersionRef.current = -1;
-    lastRightLabelsSigRef.current = '';
 
     if (barsRef.current.length > 0) {
       candleSeries.setData(
@@ -772,14 +727,12 @@ export const TradingChart = memo(function TradingChart({
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
       vpPrimitiveRef.current = null;
-      aiPrimitiveRef.current?.setOnRightLabelsUpdate(null);
       aiPrimitiveRef.current = null;
       aiPriceLinesRef.current = { entry: null, tp1: null, tp2: null, sl: null };
       primitiveRef.current = null;
       overlaySeriesMapRef.current.clear();
       overlaySigMapRef.current.clear();
       lastOverlayDatasetVersionRef.current = -1;
-      lastRightLabelsSigRef.current = '';
       lastAiScaleKeyRef.current = '';
     };
   }, [isChartReady, chartBg, chartText, chartGrid, chartBorder]);
@@ -1468,8 +1421,13 @@ export const TradingChart = memo(function TradingChart({
   }, [drawings, draftDrawing, selectedId, hideAllDrawings, timeframe, isChartReady, datasetVersion]);
 
   useEffect(() => {
-    const activeAi = aiDrawingsActive && aiAnalysis && aiAnalysis.symbol === symbol ? aiAnalysis : null;
-    lastRightLabelsSigRef.current = '';
+    const activeAi =
+      aiDrawingsActive &&
+      aiAnalysis &&
+      aiAnalysis.symbol === symbol &&
+      aiAnalysis.timeframe === timeframe
+        ? aiAnalysis
+        : null;
     aiPrimitiveRef.current?.setState({
       visible: showAiLevels || showAiBoxes,
       showLevels: showAiLevels,
@@ -1503,11 +1461,11 @@ export const TradingChart = memo(function TradingChart({
       if (activeAi && (showAiLevels || showAiBoxes)) {
         const geom = validateAiTradeGeometry(activeAi);
         if (geom.valid) {
-          // Draw crisp 1px horizontal Entry boundary line without adding cluttered center/right ENTRY text
+          // 1px horizontal level lines inside the candlestick chart; TP1, TP2, ENTRY, and SL axis labels are rendered natively on the right price axis via AiLevelsPrimitive.priceAxisViews()
           if (showAiLevels || showAiBoxes) {
             aiPriceLinesRef.current.entry = candleSeries.createPriceLine({
               price: geom.entry,
-              color: '#38BDF8',
+              color: '#0284C7',
               lineWidth: 1,
               lineStyle: LineStyle.Solid,
               lineVisible: true,
@@ -1522,7 +1480,7 @@ export const TradingChart = memo(function TradingChart({
               lineWidth: 1,
               lineStyle: LineStyle.Solid,
               lineVisible: true,
-              axisLabelVisible: true,
+              axisLabelVisible: false,
               title: '',
             });
           }
@@ -1533,7 +1491,7 @@ export const TradingChart = memo(function TradingChart({
               lineWidth: 1,
               lineStyle: LineStyle.Solid,
               lineVisible: true,
-              axisLabelVisible: true,
+              axisLabelVisible: false,
               title: '',
             });
           }
@@ -1544,7 +1502,7 @@ export const TradingChart = memo(function TradingChart({
               lineWidth: 1,
               lineStyle: LineStyle.Solid,
               lineVisible: true,
-              axisLabelVisible: true,
+              axisLabelVisible: false,
               title: '',
             });
           }
@@ -1565,8 +1523,6 @@ export const TradingChart = memo(function TradingChart({
           aiPrimitiveRef.current?.requestRedraw();
         });
       });
-    } else if (rightLabelsRailRef.current) {
-      rightLabelsRailRef.current.replaceChildren();
     }
   }, [
     aiAnalysis,
@@ -2168,7 +2124,14 @@ export const TradingChart = memo(function TradingChart({
           setActiveTool('select');
           setAlertSelectMode((prev) => !prev);
         }}
-        aiAnalysis={aiDrawingsActive ? aiAnalysis : null}
+        aiAnalysis={
+          aiDrawingsActive &&
+          aiAnalysis &&
+          aiAnalysis.symbol === symbol &&
+          aiAnalysis.timeframe === timeframe
+            ? aiAnalysis
+            : null
+        }
         aiDrawingsActive={aiDrawingsActive}
         showAiLevels={showAiLevels}
         onHideAiDrawings={onHideAiDrawings}
@@ -2196,6 +2159,16 @@ export const TradingChart = memo(function TradingChart({
         sidebarOpen={sidebarOpen}
         onToggleSidebar={onToggleSidebar}
       />
+
+      {/* Top 5 Crypto Coins Horizontal Slider directly above chart & below main chart toolbar */}
+      {!activeFullscreen && onSelectSymbolFromSlider && (
+        <TopCoinsSlider
+          selectedSymbol={symbol}
+          quotesMap={quotesMap}
+          showInr={showInrForCrypto}
+          onSelectSymbol={onSelectSymbolFromSlider}
+        />
+      )}
 
       {/* Active Indicators Legend & Three-Dot Context Menu */}
       <ActiveIndicators
@@ -2514,18 +2487,6 @@ export const TradingChart = memo(function TradingChart({
                 />
                 <div ref={mainRef} className="w-full h-full" />
               </div>
-              {aiDrawingsActive &&
-                aiAnalysis &&
-                aiAnalysis.symbol === symbol &&
-                showAiLevels &&
-                (showAiTp1 || showAiTp2 || showAiSl) &&
-                aiAnalysis.signal !== 'WAIT' && (
-                  <div
-                    ref={rightLabelsRailRef}
-                    aria-label="AI Target Price Labels"
-                    className="w-[126px] sm:w-[162px] shrink-0 h-full border-l tp-border tp-inset relative overflow-hidden pointer-events-none select-none"
-                  />
-                )}
             </div>
 
             {/* Separate Stacked Indicator Panels */}

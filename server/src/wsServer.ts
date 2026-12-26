@@ -1,5 +1,6 @@
 import type { Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
+import { isOriginAllowed } from './config.js';
 import { findInstrument, findInstrumentByDeltaSymbol, MARKET_CATALOG } from './providers/catalog.js';
 import { fetchCryptoQuotesBatch } from './providers/cryptoProvider.js';
 import {
@@ -50,7 +51,20 @@ interface DeltaCandleWsMsg {
 }
 
 export function attachWebSocketServer(server: HttpServer): () => void {
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    verifyClient: (info, cb) => {
+      const allowed = isOriginAllowed(info.origin, info.req.headers.host);
+      if (!allowed) {
+        logStructured('warn', 'WS_ORIGIN_REJECTED', {
+          origin: info.origin || null,
+          host: info.req.headers.host || null,
+        });
+      }
+      cb(allowed, allowed ? undefined : 403, allowed ? undefined : 'Forbidden origin');
+    },
+  });
   const clients = new Set<ClientMeta>();
   const deltaBySymbol = new Map(
     MARKET_CATALOG.filter((m) => m.market === 'CRYPTO' && m.deltaSymbol).map((m) => [
@@ -68,6 +82,27 @@ export function attachWebSocketServer(server: HttpServer): () => void {
   let closingServer = false;
   let activeChannels = new Set<string>(); // "<resolution>|<deltaSymbol>"
   const lastDbFlushByKey = new Map<string, { ts: number; barTime: number }>();
+  let marketStreamStatus: 'CONNECTING' | 'LIVE' | 'UNAVAILABLE' = 'CONNECTING';
+  let marketStatusReason: string | null = 'Connecting to Delta Exchange market feed...';
+
+  function broadcastMarketStatus(
+    nextStatus: 'CONNECTING' | 'LIVE' | 'UNAVAILABLE',
+    reason: string | null
+  ): void {
+    if (marketStreamStatus === nextStatus && marketStatusReason === reason) return;
+    marketStreamStatus = nextStatus;
+    marketStatusReason = reason;
+    const payload = JSON.stringify({
+      type: 'MARKET_STATUS',
+      status: nextStatus,
+      provider: 'DELTA_EXCHANGE',
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+    for (const c of clients) {
+      safeWsSend(c.ws, payload);
+    }
+  }
 
   wss.on('error', (err) => {
     logStructured('warn', 'WS_SERVER_ERROR', { message: err.message });
@@ -182,6 +217,7 @@ export function attachWebSocketServer(server: HttpServer): () => void {
     }
 
     logStructured('info', 'DELTA_WS_CONNECTING', { url: DELTA_WS_URL });
+    broadcastMarketStatus('CONNECTING', 'Connecting to Delta Exchange stream...');
     const upstream = new WebSocket(DELTA_WS_URL, { family: 4, handshakeTimeout: 10000 });
     deltaWs = upstream;
 
@@ -195,6 +231,7 @@ export function attachWebSocketServer(server: HttpServer): () => void {
         channels: Array.from(activeChannels),
         wasReconnect,
       });
+      broadcastMarketStatus('LIVE', null);
       // Request Delta Exchange server heartbeats + send periodic pings
       upstream.send(JSON.stringify({ type: 'enable_heartbeat' }));
       sendChannelOp('subscribe', Array.from(activeChannels));
@@ -242,10 +279,27 @@ export function attachWebSocketServer(server: HttpServer): () => void {
     upstream.on('message', (raw) => {
       lastDeltaMessageAt = Date.now();
       try {
-        const msg = JSON.parse(raw.toString()) as DeltaCandleWsMsg;
+        const msg = JSON.parse(raw.toString()) as DeltaCandleWsMsg & {
+          error?: { message?: string; code?: string } | string;
+          message?: string;
+        };
+        if (msg.type === 'error' || msg.error) {
+          const reason =
+            typeof msg.error === 'string'
+              ? msg.error
+              : msg.error?.message || msg.message || 'Delta Exchange subscription error.';
+          logStructured('warn', 'DELTA_WS_UPSTREAM_ERROR', { reason });
+          broadcastMarketStatus('UNAVAILABLE', reason);
+          return;
+        }
+        if (msg.type === 'subscriptions') {
+          broadcastMarketStatus('LIVE', null);
+          return;
+        }
         if (!msg.type || !msg.type.startsWith('candlestick_') || !msg.symbol || !msg.candle_start_time) {
           return;
         }
+        broadcastMarketStatus('LIVE', null);
         const inst = deltaBySymbol.get(msg.symbol) || findInstrumentByDeltaSymbol(msg.symbol);
         if (!inst) return;
         const tf = (msg.resolution || msg.type.replace('candlestick_', '')) as Timeframe;
@@ -320,6 +374,10 @@ export function attachWebSocketServer(server: HttpServer): () => void {
       activeChannels.clear();
       if (closingServer || getNeededDeltaChannels().channels.size === 0) return;
 
+      broadcastMarketStatus(
+        'UNAVAILABLE',
+        `Delta Exchange stream closed (code=${code}). Reconnecting...`
+      );
       const delayMs = Math.min(15000, Math.pow(2, Math.min(deltaReconnectAttempt, 3)) * 1000);
       deltaReconnectAttempt += 1;
       logStructured('warn', 'DELTA_WS_CLOSED_RECONNECTING', {
@@ -333,6 +391,7 @@ export function attachWebSocketServer(server: HttpServer): () => void {
 
     upstream.on('error', (err) => {
       logStructured('warn', 'DELTA_WS_ERROR', { message: err.message });
+      broadcastMarketStatus('UNAVAILABLE', `Delta Exchange connection error: ${err.message}`);
       upstream.terminate();
     });
   }
@@ -383,6 +442,16 @@ export function attachWebSocketServer(server: HttpServer): () => void {
       JSON.stringify({
         type: 'WELCOME',
         message: 'Connected to TradePilot Delta Exchange live stream',
+        timestamp: new Date().toISOString(),
+      })
+    );
+    safeWsSend(
+      ws,
+      JSON.stringify({
+        type: 'MARKET_STATUS',
+        status: marketStreamStatus,
+        provider: 'DELTA_EXCHANGE',
+        reason: marketStatusReason,
         timestamp: new Date().toISOString(),
       })
     );
@@ -449,6 +518,9 @@ export function attachWebSocketServer(server: HttpServer): () => void {
       const quotes = await fetchCryptoQuotesBatch(cryptoInstruments);
       const liveQuotes = quotes.filter((q) => q.status === 'LIVE');
       if (liveQuotes.length > 0) {
+        if (!deltaWs || deltaWs.readyState === WebSocket.OPEN) {
+          broadcastMarketStatus('LIVE', null);
+        }
         const payload = JSON.stringify({
           type: 'QUOTES_UPDATE',
           quotes: liveQuotes,
@@ -459,12 +531,20 @@ export function attachWebSocketServer(server: HttpServer): () => void {
             client.ws.send(payload);
           }
         }
+      } else {
+        broadcastMarketStatus(
+          'UNAVAILABLE',
+          'Live market quotes unavailable from Delta Exchange.'
+        );
       }
 
       const triggered = evaluateAlertsForQuotes(quotes);
       broadcastTriggeredAlerts(triggered);
-    } catch {
-      // Upstream temporarily unavailable; never broadcast fake ticks
+    } catch (err) {
+      broadcastMarketStatus(
+        'UNAVAILABLE',
+        `Delta Exchange quote feed error: ${err instanceof Error ? err.message : 'upstream unreachable'}`
+      );
     } finally {
       pollingQuotes = false;
     }

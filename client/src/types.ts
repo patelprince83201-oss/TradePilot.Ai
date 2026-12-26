@@ -902,6 +902,8 @@ export interface NotificationPreferences {
   inAppEnabled: boolean;
   soundEnabled: boolean;
   smsEnabled: boolean;
+  telegramEnabled?: boolean;
+  telegramChatId?: string | null;
   updatedAt: string;
 }
 
@@ -935,6 +937,8 @@ export interface NotificationChannelStatus {
   freeEmailDailyLimit: number;
   pushConfigured: boolean;
   pushSubscriptionCount: number;
+  telegramBotConfigured?: boolean;
+  telegramUserLinked?: boolean;
   telegramConfigured?: boolean;
   smsAvailable: boolean;
   smsNotice: string;

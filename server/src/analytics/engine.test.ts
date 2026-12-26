@@ -57,7 +57,10 @@ import {
   getProviderHealthSnapshot,
   searchCatalogInstruments,
 } from '../providers/marketService.js';
-import { providerHealth } from '../providers/adapters/baseAdapter.js';
+import http from 'node:http';
+import express from 'express';
+import { createApiRateLimiters } from '../middleware/rateLimiters.js';
+import { parseRetryAfterMs, providerHealth } from '../providers/adapters/baseAdapter.js';
 import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { db, initDatabase } from '../db.js';
@@ -331,6 +334,66 @@ describe('Licensed Feed Honesty Guard (No Fake NSE/BSE Data)', () => {
     });
     providerHealth.recordError('test_rate_limit', 'HTTP 429', 429);
     assert.equal(providerHealth.isInBackoff('test_rate_limit'), true);
+
+    assert.equal(parseRetryAfterMs('12'), 12000);
+    providerHealth.recordError('test_rate_limit', 'HTTP 429', 429, 25000);
+    const updated = providerHealth.getAll().find((p) => p.id === 'test_rate_limit');
+    assert.ok(updated?.backoffUntil);
+    assert.ok(new Date(updated!.backoffUntil!).getTime() - Date.now() >= 20000);
+  });
+
+  it('enforces tiered API rate limits with JSON 429 + Retry-After while exempting /api/health', async () => {
+    const testApp = express();
+    const { marketReadRateLimiter, generalApiRateLimiter } = createApiRateLimiters({
+      windowMs: 60_000,
+      marketReadLimit: 3,
+      generalApiLimit: 2,
+    });
+    testApp.use('/api', marketReadRateLimiter);
+    testApp.use('/api', generalApiRateLimiter);
+    testApp.get('/api/health', (_req, res) => res.json({ ok: true }));
+    testApp.get('/api/markets/ping', (_req, res) => res.json({ ok: true }));
+    testApp.get('/api/account/ping', (_req, res) => res.json({ ok: true }));
+
+    const srv = http.createServer(testApp);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = srv.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      // Health checks must never be rate-limited even past bucket thresholds
+      for (let i = 0; i < 6; i++) {
+        const h = await fetch(`${base}/api/health`);
+        assert.equal(h.status, 200);
+      }
+
+      // Market reads get independent higher bucket (3 allowed, 4th returns structured JSON 429)
+      for (let i = 0; i < 3; i++) {
+        const m = await fetch(`${base}/api/markets/ping`);
+        assert.equal(m.status, 200);
+      }
+      const mBlocked = await fetch(`${base}/api/markets/ping`);
+      assert.equal(mBlocked.status, 429);
+      assert.ok(Number(mBlocked.headers.get('retry-after')) >= 1);
+      const mBody = (await mBlocked.json()) as {
+        error?: string;
+        code?: string;
+        retryAfterSeconds?: number;
+      };
+      assert.equal(mBody.code, 'RATE_LIMITED');
+      assert.ok(mBody.error && mBody.error.includes('market-data'));
+      assert.ok((mBody.retryAfterSeconds ?? 0) >= 1);
+
+      // General API bucket stays independent of market reads (2 allowed, 3rd returns 429)
+      assert.equal((await fetch(`${base}/api/account/ping`)).status, 200);
+      assert.equal((await fetch(`${base}/api/account/ping`)).status, 200);
+      const gBlocked = await fetch(`${base}/api/account/ping`);
+      assert.equal(gBlocked.status, 429);
+      const gBody = (await gBlocked.json()) as { code?: string };
+      assert.equal(gBody.code, 'RATE_LIMITED');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });
 

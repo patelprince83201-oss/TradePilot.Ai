@@ -60,8 +60,9 @@ export function validateSecurityEnvironment() {
         if (!config.security.enforceHttps) {
             errors.push('ENFORCE_HTTPS must be enabled in production.');
         }
-        if (!config.clientOrigin.startsWith('https://')) {
-            warnings.push('CLIENT_ORIGIN is not using https:// in production.');
+        if (config.allowedOrigins.length > 0 &&
+            !config.allowedOrigins.some((origin) => origin.startsWith('https://'))) {
+            warnings.push('No https:// origin is configured in CLIENT_ORIGIN / ALLOWED_ORIGINS in production.');
         }
         if (config.authDelivery.allowDevOtpPreview) {
             errors.push('ALLOW_DEV_OTP_PREVIEW cannot be enabled in production.');

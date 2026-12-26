@@ -7,7 +7,7 @@ export interface PixelPoint {
   y: number;
 }
 
-export function timeframeSeconds(tf: Timeframe): number {
+export function timeframeSeconds(tf: Timeframe | string): number {
   switch (tf) {
     case '1m':
       return 60;
@@ -25,6 +25,22 @@ export function timeframeSeconds(tf: Timeframe): number {
       return 7200;
     case '4h':
       return 14400;
+    case '6h':
+      return 21600;
+    case '8h':
+      return 28800;
+    case '12h':
+      return 43200;
+    case '1d':
+    case '1D':
+      return 86400;
+    case '1w':
+    case '1W':
+      return 604800;
+    case '1M':
+      return 2592000;
+    default:
+      return 3600;
   }
 }
 

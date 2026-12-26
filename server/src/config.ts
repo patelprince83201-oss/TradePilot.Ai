@@ -262,6 +262,7 @@ export function isValidResendApiKeyFormat(apiKey: string): boolean {
 export interface LiveTelegramConfig {
   botToken: string;
   chatId: string;
+  botConfigured: boolean;
   configured: boolean;
   missing: string[];
 }
@@ -275,6 +276,7 @@ export function getLiveTelegramConfig(): LiveTelegramConfig {
   return {
     botToken,
     chatId,
+    botConfigured: Boolean(botToken),
     configured: missing.length === 0,
     missing,
   };
@@ -418,9 +420,225 @@ export function getLiveFirebaseAdminConfig(): LiveFirebaseAdminConfig {
   };
 }
 
+export interface PublicFirebaseWebConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+}
+
+function readPublicClientFirebaseEnvFromDisk(): Record<string, string> {
+  const clientEnvPath = path.join(repoRoot, 'client', '.env');
+  if (!fs.existsSync(clientEnvPath)) return {};
+  try {
+    const parsed = dotenv.parse(fs.readFileSync(clientEnvPath, 'utf8'));
+    const safe: Record<string, string> = {};
+    for (const key of [
+      'VITE_FIREBASE_API_KEY',
+      'VITE_FIREBASE_AUTH_DOMAIN',
+      'VITE_FIREBASE_PROJECT_ID',
+      'VITE_FIREBASE_STORAGE_BUCKET',
+      'VITE_FIREBASE_MESSAGING_SENDER_ID',
+      'VITE_FIREBASE_APP_ID',
+    ]) {
+      if (parsed[key]) safe[key] = parsed[key];
+    }
+    return safe;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Returns strictly non-secret Firebase Web SDK configuration (never private keys or service accounts).
+ */
+export function getPublicFirebaseWebConfig(): PublicFirebaseWebConfig | null {
+  const diskFallback = readPublicClientFirebaseEnvFromDisk();
+  const apiKey = firstNonEmpty(process.env.VITE_FIREBASE_API_KEY, diskFallback.VITE_FIREBASE_API_KEY);
+  const authDomain = firstNonEmpty(
+    process.env.VITE_FIREBASE_AUTH_DOMAIN,
+    diskFallback.VITE_FIREBASE_AUTH_DOMAIN
+  );
+  const projectId = firstNonEmpty(
+    process.env.VITE_FIREBASE_PROJECT_ID,
+    diskFallback.VITE_FIREBASE_PROJECT_ID,
+    process.env.FIREBASE_PROJECT_ID
+  );
+  const storageBucket = firstNonEmpty(
+    process.env.VITE_FIREBASE_STORAGE_BUCKET,
+    diskFallback.VITE_FIREBASE_STORAGE_BUCKET
+  );
+  const messagingSenderId = firstNonEmpty(
+    process.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    diskFallback.VITE_FIREBASE_MESSAGING_SENDER_ID
+  );
+  const appId = firstNonEmpty(process.env.VITE_FIREBASE_APP_ID, diskFallback.VITE_FIREBASE_APP_ID);
+
+  if (
+    !apiKey ||
+    !authDomain ||
+    !projectId ||
+    !appId ||
+    apiKey.includes('your-firebase-') ||
+    projectId.includes('your-firebase-')
+  ) {
+    return null;
+  }
+
+  return {
+    apiKey,
+    authDomain,
+    projectId,
+    storageBucket,
+    messagingSenderId,
+    appId,
+  };
+}
+
+export interface LiveSmsDeliveryConfig {
+  smsProvider: 'auto' | 'firebase' | 'twilio' | 'msg91' | 'disabled';
+  twilioAccountSid: string;
+  twilioAuthToken: string;
+  twilioFromNumber: string;
+  msg91AuthKey: string;
+  msg91TemplateId: string;
+  msg91SenderId: string;
+  msg91OtpExpiry: number;
+  msg91WebOtpDomain: string;
+}
+
+export function getLiveSmsDeliveryConfig(): LiveSmsDeliveryConfig {
+  const rawProvider = stripWrappingQuotes(process.env.SMS_PROVIDER).toLowerCase();
+  const smsProvider = (
+    ['auto', 'firebase', 'twilio', 'msg91', 'disabled', 'none'].includes(rawProvider)
+      ? rawProvider === 'none'
+        ? 'disabled'
+        : rawProvider
+      : 'auto'
+  ) as LiveSmsDeliveryConfig['smsProvider'];
+
+  return {
+    smsProvider,
+    twilioAccountSid: stripWrappingQuotes(process.env.TWILIO_ACCOUNT_SID),
+    twilioAuthToken: firstNonEmpty(process.env.TWILIO_AUTH_TOKEN, process.env.SMS_API_KEY),
+    twilioFromNumber: firstNonEmpty(process.env.TWILIO_FROM_NUMBER, process.env.SMS_SENDER_ID),
+    msg91AuthKey: firstNonEmpty(process.env.MSG91_AUTH_KEY, process.env.SMS_API_KEY),
+    msg91TemplateId: stripWrappingQuotes(process.env.MSG91_TEMPLATE_ID),
+    msg91SenderId: firstNonEmpty(process.env.MSG91_SENDER_ID, process.env.SMS_SENDER_ID),
+    msg91OtpExpiry: Math.max(
+      1,
+      Math.min(1440, Number(stripWrappingQuotes(process.env.MSG91_OTP_EXPIRY) || 5))
+    ),
+    msg91WebOtpDomain: stripWrappingQuotes(process.env.MSG91_WEBOTP_DOMAIN)
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/.*$/, ''),
+  };
+}
+
 // ========================================
 // 8. MAIN APPLICATION CONFIGURATION
 // ========================================
+
+function normalizeOriginEntry(raw: string): string {
+  const trimmed = stripWrappingQuotes(raw).replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed.toLowerCase();
+  // Support hostnames injected by platforms like VERCEL_URL (`app.vercel.app`)
+  if (/^[a-z0-9.-]+(:\d+)?$/i.test(trimmed) || trimmed.startsWith('*.')) {
+    const scheme =
+      trimmed.startsWith('localhost') || trimmed.startsWith('127.0.0.1') ? 'http' : 'https';
+    return `${scheme}://${trimmed}`.toLowerCase();
+  }
+  return trimmed.toLowerCase();
+}
+
+export function getAllowedOrigins(): string[] {
+  const rawSources = [
+    process.env.CLIENT_ORIGIN,
+    process.env.CLIENT_ORIGINS,
+    process.env.ALLOWED_ORIGINS,
+    process.env.FRONTEND_URL,
+    process.env.VERCEL_URL,
+    process.env.RENDER_EXTERNAL_URL,
+  ];
+  const entries = new Set<string>();
+  for (const src of rawSources) {
+    if (!src) continue;
+    for (const part of src.split(',')) {
+      const norm = normalizeOriginEntry(part);
+      if (norm) entries.add(norm);
+    }
+  }
+  if (nodeEnv !== 'production') {
+    entries.add('http://localhost:5173');
+    entries.add('http://127.0.0.1:5173');
+    entries.add(`http://localhost:${Number(process.env.PORT || 4000)}`);
+    entries.add(`http://127.0.0.1:${Number(process.env.PORT || 4000)}`);
+  }
+  return Array.from(entries);
+}
+
+export function isOriginAllowed(
+  origin: string | undefined,
+  requestHost?: string
+): boolean {
+  if (!origin) return true;
+  const normalized = normalizeOriginEntry(origin);
+  if (!normalized) return false;
+
+  // Same-origin requests (e.g. Render monolith serving client/dist directly) are always allowed
+  if (requestHost) {
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.host.toLowerCase() === requestHost.trim().toLowerCase()) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  // Always allow local loopback origins in non-production development
+  if (nodeEnv !== 'production') {
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+        return true;
+      }
+    } catch {
+      // ignore parse failures
+    }
+  }
+
+  const allowed = getAllowedOrigins();
+  if (allowed.includes('*') || allowed.includes(normalized)) {
+    return true;
+  }
+
+  // Support wildcard origin patterns configured explicitly in ALLOWED_ORIGINS (e.g. https://*.vercel.app)
+  try {
+    const reqUrl = new URL(normalized);
+    for (const pattern of allowed) {
+      if (!pattern.includes('*')) continue;
+      const wildcardMatch = pattern.match(/^(https?):\/\/\*\.(.+)$/i);
+      if (!wildcardMatch) continue;
+      const [, scheme, suffix] = wildcardMatch;
+      if (
+        reqUrl.protocol === `${scheme.toLowerCase()}:` &&
+        (reqUrl.hostname === suffix.toLowerCase() ||
+          reqUrl.hostname.endsWith(`.${suffix.toLowerCase()}`))
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
 
 export const config = {
   port: Number(process.env.PORT || 4000),
@@ -430,7 +648,9 @@ export const config = {
   nodeEnv,
 
   clientOrigin:
-    process.env.CLIENT_ORIGIN || 'http://localhost:5173',
+    stripWrappingQuotes(process.env.CLIENT_ORIGIN).split(',')[0]?.trim() || 'http://localhost:5173',
+
+  allowedOrigins: getAllowedOrigins(),
 
   dataDir,
 

@@ -423,6 +423,8 @@ export function initDatabase() {
       in_app_enabled INTEGER NOT NULL DEFAULT 1,
       sound_enabled INTEGER NOT NULL DEFAULT 1,
       sms_enabled INTEGER NOT NULL DEFAULT 0,
+      telegram_enabled INTEGER NOT NULL DEFAULT 1,
+      telegram_chat_id TEXT,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -495,6 +497,33 @@ export function initDatabase() {
 
     CREATE INDEX IF NOT EXISTS idx_consumed_firebase_uid_time
       ON consumed_firebase_tokens (firebase_uid, auth_time);
+
+    CREATE TABLE IF NOT EXISTS phone_login_requests (
+      id TEXT PRIMARY KEY,
+      mobile TEXT NOT NULL,
+      canonical_mobile TEXT NOT NULL,
+      country_code TEXT NOT NULL DEFAULT '+91',
+      exchange_secret_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXPIRED')),
+      user_id TEXT,
+      reviewed_by TEXT,
+      review_note TEXT,
+      ip_address TEXT,
+      user_agent TEXT,
+      expires_at TEXT NOT NULL,
+      reviewed_at TEXT,
+      consumed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_phone_login_requests_status_created
+      ON phone_login_requests (status, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_phone_login_requests_canonical_status
+      ON phone_login_requests (canonical_mobile, status, expires_at DESC);
   `);
     try {
         db.exec('ALTER TABLE alerts ADD COLUMN reference_price REAL;');
@@ -523,6 +552,18 @@ export function initDatabase() {
     }
     catch {
         // Ignore if already migrated
+    }
+    try {
+        db.exec('ALTER TABLE notification_preferences ADD COLUMN telegram_enabled INTEGER NOT NULL DEFAULT 1;');
+    }
+    catch {
+        // Column already exists
+    }
+    try {
+        db.exec('ALTER TABLE notification_preferences ADD COLUMN telegram_chat_id TEXT;');
+    }
+    catch {
+        // Column already exists
     }
     try {
         const logTableSql = db

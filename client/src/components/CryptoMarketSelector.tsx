@@ -10,7 +10,7 @@ import {
 import type { MarketInstrument, QuoteSnapshot } from '../types';
 import { IconButton, LoadingSkeleton, PriceDisplay, SearchInput } from './ui';
 
-type SelectorSection = 'ALL' | 'CRYPTO' | 'STOCKS' | 'FAVORITES' | 'WATCHLIST';
+type SelectorSection = 'ALL' | 'FAVORITES' | 'WATCHLIST';
 
 interface CryptoMarketSelectorProps {
   instruments: MarketInstrument[];
@@ -59,7 +59,7 @@ function formatInstrumentPrice(
   const useInr = !isCrypto || (showInr && q.inrPrice !== null);
   const val = isCrypto ? (useInr ? q.inrPrice : q.price) : q.price;
   if (val === null || val === undefined) {
-    return { numeric: null, text: isCrypto ? 'Unavailable' : 'Key Req.' };
+    return { numeric: null, text: 'Unavailable' };
   }
   const prefix = useInr ? '₹' : '$';
   const maxDigits = val < 0.001 ? 7 : val < 0.01 ? 6 : val < 1 ? 4 : val < 100 ? 3 : 2;
@@ -105,16 +105,6 @@ export const CryptoMarketSelector = memo(function CryptoMarketSelector({
     }
   }, [collapsed]);
 
-  const cryptoCount = useMemo(
-    () => instruments.filter((inst) => inst.market === 'CRYPTO').length,
-    [instruments]
-  );
-
-  const stockCount = useMemo(
-    () => instruments.filter((inst) => inst.market !== 'CRYPTO').length,
-    [instruments]
-  );
-
   const favoritesCount = useMemo(
     () => instruments.filter((inst) => favorites.has(inst.symbol)).length,
     [instruments, favorites]
@@ -128,8 +118,7 @@ export const CryptoMarketSelector = memo(function CryptoMarketSelector({
   const filteredList = useMemo(() => {
     const q = search.trim().toLowerCase();
     return instruments.filter((inst) => {
-      if (section === 'CRYPTO' && inst.market !== 'CRYPTO') return false;
-      if (section === 'STOCKS' && inst.market === 'CRYPTO') return false;
+      if (inst.market !== 'CRYPTO') return false;
       if (section === 'FAVORITES' && !favorites.has(inst.symbol)) return false;
       if (section === 'WATCHLIST' && !watchlist.has(inst.symbol)) return false;
       if (!q) return true;
@@ -245,16 +234,14 @@ export const CryptoMarketSelector = memo(function CryptoMarketSelector({
               onChange={(e) => setSearch(e.target.value)}
               onClear={() => setSearch('')}
               containerClassName="flex-1 max-w-md"
-              placeholder="Search crypto pairs or stocks (BTC, ETH, SOL, RELIANCE, NIFTY...)"
+              placeholder="Search cryptocurrencies (BTC, ETH, BNB, SOL, XRP...)"
               aria-label="Search cryptocurrency symbols"
             />
 
             <div className="flex flex-wrap items-center gap-1">
               {(
                 [
-                  { id: 'ALL', label: `All (${instruments.length})` },
-                  { id: 'CRYPTO', label: `Crypto (${cryptoCount})` },
-                  { id: 'STOCKS', label: `Stocks (${stockCount})` },
+                  { id: 'ALL', label: `All Coins (${instruments.length})` },
                   { id: 'FAVORITES', label: `Favorites (${favoritesCount})` },
                   { id: 'WATCHLIST', label: `Watchlist (${watchlistCount})` },
                 ] as const

@@ -175,8 +175,11 @@ export function AdminSecurityView({ user }: AdminSecurityViewProps) {
       case 'ACTIVE':
       case 'SUCCESS':
       case 'COMPLETED':
+      case 'APPROVED':
       case 'ADMIN':
         return 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
+      case 'PENDING':
+        return 'bg-amber-500/15 text-amber-400 border-amber-500/30';
       case 'FLAGGED':
       case 'MEDIUM':
       case 'ACKNOWLEDGED':
@@ -188,6 +191,7 @@ export function AdminSecurityView({ user }: AdminSecurityViewProps) {
       case 'HIGH':
       case 'CRITICAL':
       case 'OPEN':
+      case 'REJECTED':
       case 'EXPIRED':
       case 'CANCELLED':
       case 'FAILED':

@@ -2,10 +2,11 @@ import crypto from 'node:crypto';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import { getLiveTelegramConfig } from '../config.js';
 import { findInstrument } from '../providers/catalog.js';
-import { requireAdmin, requireAuth } from '../security.js';
+import { requireAuth } from '../security.js';
 import { deleteUserNotification, dispatchNotificationForEvent, getNotificationChannelStatus, getOrCreateNotificationPreferences, listUserNotifications, markAllNotificationsRead, markNotificationRead, removePushSubscription, savePushSubscription, updateNotificationPreferences, } from '../services/notificationService.js';
-import { getTelegramStatus, sendTelegramConnectionTest } from '../services/telegramService.js';
+import { getTelegramStatus, isValidTelegramChatId, sendTelegramConnectionTest, } from '../services/telegramService.js';
 import { getOrCreateVapidKeys } from '../services/webPushService.js';
 export const notificationsRouter = express.Router();
 notificationsRouter.use(requireAuth);
@@ -22,6 +23,11 @@ const preferencesSchema = z.object({
     inAppEnabled: z.boolean().optional(),
     soundEnabled: z.boolean().optional(),
     smsEnabled: z.boolean().optional(),
+    telegramEnabled: z.boolean().optional(),
+    telegramChatId: z
+        .union([z.string().trim().max(32), z.null()])
+        .optional()
+        .refine((val) => val === undefined || val === null || val === '' || isValidTelegramChatId(val), { message: 'Telegram Chat ID must be a valid numeric ID (e.g. 123456789 or -100123456789).' }),
 });
 const pushSubscriptionSchema = z.object({
     endpoint: z
@@ -65,7 +71,9 @@ notificationsRouter.get('/preferences', (req, res) => {
 notificationsRouter.put('/preferences', (req, res) => {
     const parsed = preferencesSchema.safeParse(req.body);
     if (!parsed.success) {
-        res.status(400).json({ error: 'Invalid notification preference payload.' });
+        res.status(400).json({
+            error: parsed.error.issues[0]?.message || 'Invalid notification preference payload.',
+        });
         return;
     }
     const preferences = updateNotificationPreferences(req.user.userId, parsed.data);
@@ -157,17 +165,40 @@ notificationsRouter.post('/test', testNotificationLimiter, async (req, res) => {
         channels: outcome.channels,
     });
 });
-notificationsRouter.post('/telegram/test', requireAdmin, testNotificationLimiter, async (_req, res) => {
-    const status = getTelegramStatus();
-    if (!status.configured) {
-        res.status(400).json({
+notificationsRouter.post('/telegram/test', testNotificationLimiter, async (req, res) => {
+    const userId = req.user.userId;
+    const isAdmin = req.user.role === 'admin';
+    const prefs = getOrCreateNotificationPreferences(userId);
+    const tgStatus = getTelegramStatus();
+    const globalFallback = isAdmin ? getLiveTelegramConfig().chatId : '';
+    const targetChatId = prefs.telegramChatId || globalFallback;
+    // Non-admin users cannot probe or trigger tests against global server credentials without linking their own Chat ID
+    if (!isAdmin && !prefs.telegramChatId) {
+        res.status(403).json({
             ok: false,
             telegramConfigured: false,
-            error: `Telegram Bot is not configured on the server. Missing environment variable(s): ${status.missing.join(', ')}.`,
+            error: 'Save your personal Telegram Chat ID first, or sign in as admin.',
+            code: 'FORBIDDEN_ROLE',
         });
         return;
     }
-    const result = await sendTelegramConnectionTest();
+    if (!tgStatus.botConfigured || !targetChatId) {
+        const missing = [];
+        if (!tgStatus.botConfigured)
+            missing.push('TELEGRAM_BOT_TOKEN');
+        if (!targetChatId)
+            missing.push('TELEGRAM_CHAT_ID');
+        res.status(400).json({
+            ok: false,
+            telegramConfigured: false,
+            error: `Telegram Bot is not configured. Missing: ${missing.join(', ')}.`,
+        });
+        return;
+    }
+    const result = await sendTelegramConnectionTest({
+        chatId: targetChatId,
+        allowGlobalAdminFallback: isAdmin,
+    });
     if (!result.ok) {
         res.status(result.status >= 400 && result.status < 500 ? result.status : 502).json({
             ok: false,

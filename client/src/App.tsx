@@ -28,7 +28,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { api } from './api';
+import { api, getApiUrl, getStoredSessionToken, getWebSocketUrl } from './api';
 import { AdminSecurityView } from './components/AdminSecurityView';
 import { AiAnalysisPanel } from './components/AiAnalysisPanel';
 import { AlertsView } from './components/AlertsView';
@@ -91,9 +91,6 @@ type NavTab =
 
 const MARKET_TABS: Array<{ id: MarketCategory; label: string }> = [
   { id: 'CRYPTO', label: 'Crypto' },
-  { id: 'INDIA_INDEX', label: 'Indices' },
-  { id: 'NSE_STOCK', label: 'NSE' },
-  { id: 'BSE_STOCK', label: 'BSE' },
 ];
 
 const LOCAL_LAYOUTS_KEY = 'tradepilot_guest_layouts_v1';
@@ -145,6 +142,22 @@ interface PersistedAiStore {
   bySymbol: Record<string, SymbolAiPersistedEntry>;
 }
 
+function getAiStoreKey(symbol: string, timeframe: Timeframe): string {
+  return `${symbol.trim().toUpperCase()}|${timeframe}`;
+}
+
+function findSavedAiEntry(
+  store: PersistedAiStore,
+  symbol: string,
+  timeframe: Timeframe
+): SymbolAiPersistedEntry | undefined {
+  const exact = store.bySymbol[getAiStoreKey(symbol, timeframe)];
+  if (exact) return exact;
+  const legacy = store.bySymbol[symbol.trim().toUpperCase()];
+  if (legacy?.analysis?.timeframe === timeframe) return legacy;
+  return undefined;
+}
+
 function readPersistedAiStore(): PersistedAiStore {
   try {
     const raw = JSON.parse(localStorage.getItem(LOCAL_AI_STATE_KEY) || 'null');
@@ -178,10 +191,16 @@ function writePersistedAiStore(store: PersistedAiStore): void {
 
 const LiveFreshnessBadge = memo(function LiveFreshnessBadge({
   wsConnected,
+  wsStatus,
+  marketDataStatus,
+  marketStatusReason,
   quoteStatus,
   latestUpdateIso,
 }: {
   wsConnected: boolean;
+  wsStatus: 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED';
+  marketDataStatus: 'CONNECTING' | 'LIVE' | 'UNAVAILABLE';
+  marketStatusReason: string | null;
   quoteStatus: string | undefined;
   latestUpdateIso: string | null;
 }) {
@@ -195,33 +214,48 @@ const LiveFreshnessBadge = memo(function LiveFreshnessBadge({
     ? Math.max(0, Math.floor((nowMs - new Date(latestUpdateIso).getTime()) / 1000))
     : null;
 
-  const freshnessStatus: 'LIVE' | 'DELAYED' | 'DISCONNECTED' | 'UNCONFIGURED' = !wsConnected
-    ? 'DISCONNECTED'
-    : !quoteStatus || quoteStatus === 'UNCONFIGURED_LICENSED_FEED'
-      ? 'UNCONFIGURED'
-      : quoteStatus !== 'LIVE'
-        ? 'DISCONNECTED'
-        : freshnessSeconds !== null && freshnessSeconds > 15
-          ? 'DELAYED'
-          : 'LIVE';
+  let label = 'Connecting';
+  let tone = 'bg-amber-500/10 border-amber-500/30 text-amber-500';
+
+  if (wsStatus === 'CONNECTING') {
+    label = 'Connecting';
+    tone = 'bg-amber-500/10 border-amber-500/30 text-amber-500';
+  } else if (wsStatus === 'RECONNECTING') {
+    label = 'Reconnecting';
+    tone = 'bg-amber-500/10 border-amber-500/30 text-amber-500';
+  } else if (!wsConnected || wsStatus === 'DISCONNECTED') {
+    label = 'Disconnected';
+    tone = 'bg-rose-500/10 border-rose-500/30 text-rose-500';
+  } else if (
+    marketDataStatus === 'UNAVAILABLE' ||
+    quoteStatus === 'UNAVAILABLE'
+  ) {
+    label = 'Market Data Unavailable';
+    tone = 'bg-rose-500/10 border-rose-500/30 text-rose-500';
+  } else if (quoteStatus === 'UNCONFIGURED_LICENSED_FEED') {
+    label = 'KEY REQ.';
+    tone = 'bg-amber-500/10 border-amber-500/30 text-amber-500';
+  } else if (marketDataStatus === 'CONNECTING' || !quoteStatus) {
+    label = 'Connecting';
+    tone = 'bg-amber-500/10 border-amber-500/30 text-amber-500';
+  } else if (quoteStatus !== 'LIVE') {
+    label = 'Market Data Unavailable';
+    tone = 'bg-rose-500/10 border-rose-500/30 text-rose-500';
+  } else if (freshnessSeconds !== null && freshnessSeconds > 15) {
+    label = `Connected · DELAYED (${freshnessSeconds}s)`;
+    tone = 'bg-amber-500/10 border-amber-500/30 text-amber-500';
+  } else {
+    label = `Connected (${freshnessSeconds ?? 0}s)`;
+    tone = 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500';
+  }
 
   return (
     <div
-      className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border ${freshnessStatus === 'LIVE'
-          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500'
-          : freshnessStatus === 'DELAYED' || freshnessStatus === 'UNCONFIGURED'
-            ? 'bg-amber-500/10 border-amber-500/30 text-amber-500'
-            : 'bg-rose-500/10 border-rose-500/30 text-rose-500'
-        }`}
+      title={marketStatusReason || undefined}
+      className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border ${tone}`}
     >
       <Radio className="w-3 h-3" />
-      {freshnessStatus === 'LIVE'
-        ? `LIVE (${freshnessSeconds ?? 0}s)`
-        : freshnessStatus === 'DELAYED'
-          ? `DELAYED (${freshnessSeconds}s)`
-          : freshnessStatus === 'UNCONFIGURED'
-            ? 'KEY REQ.'
-            : 'DISCONNECTED'}
+      {label}
     </div>
   );
 });
@@ -277,6 +311,8 @@ export function App() {
   const drawingsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingDrawingsRef = useRef<{ symbol: string; drawings: ChartDrawing[] } | null>(null);
   const symbolReqIdRef = useRef<number>(0);
+  const symbolAbortRef = useRef<AbortController | null>(null);
+  const lastQuoteRefreshAtRef = useRef<number>(0);
   const indicatorsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Candles, Indicators & OrderBook
@@ -290,7 +326,7 @@ export function App() {
   const [indicators, setIndicators] = useState<IndicatorBundle | null>(null);
   const [orderBook, setOrderBook] = useState<OrderBookSnapshot | null>(null);
   const initialAiStore = readPersistedAiStore();
-  const initialSymAi = initialAiStore.bySymbol['BTCUSDT'];
+  const initialSymAi = findSavedAiEntry(initialAiStore, 'BTCUSDT', '1h');
   const [aiAnalysis, setAiAnalysis] = useState<AiAnalysisResult | null>(initialSymAi?.analysis ?? null);
   const [aiDrawingsActive, setAiDrawingsActive] = useState<boolean>(initialSymAi?.drawingsActive ?? true);
   const [aiLoading, setAiLoading] = useState(false);
@@ -311,6 +347,9 @@ export function App() {
   // Watchlist & WebSocket
   const [watchlist, setWatchlist] = useState<Set<string>>(new Set());
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsStatus, setWsStatus] = useState<'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED'>('CONNECTING');
+  const [marketDataStatus, setMarketDataStatus] = useState<'CONNECTING' | 'LIVE' | 'UNAVAILABLE'>('CONNECTING');
+  const [marketStatusReason, setMarketStatusReason] = useState<string | null>(null);
   const [wsAttempt, setWsAttempt] = useState(0);
   const wsRef = useRef<WebSocket | null>(null);
   const selectedSymbolRef = useRef(selectedSymbol);
@@ -318,7 +357,7 @@ export function App() {
   const lastSentSubRef = useRef<string | null>(null);
   selectedSymbolRef.current = selectedSymbol;
   timeframeRef.current = timeframe;
-  const [alertToast, setAlertToast] = useState<string | null>(null);
+  const [alertToast, setAlertToast] = useState<{ title: string; message: string } | null>(null);
   const [notifications, setNotifications] = useState<UserNotificationRecord[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences | null>(null);
@@ -357,7 +396,10 @@ export function App() {
     if (!incoming.isRead) {
       setUnreadNotifications((c) => c + 1);
     }
-    setAlertToast(incoming.message);
+    setAlertToast({
+      title: incoming.title || 'Price Alert Triggered',
+      message: incoming.message,
+    });
     setTimeout(() => setAlertToast(null), 8000);
     if (soundEnabled) {
       void playAlertNotificationSound();
@@ -432,17 +474,32 @@ export function App() {
   }
 
   async function refreshQuotes() {
+    lastQuoteRefreshAtRef.current = Date.now();
     setQuotesLoading(true);
     setQuotesError(null);
     try {
-      const res = await api.getQuotes();
+      const res = await api.getQuotes('CRYPTO');
       const next: Record<string, QuoteSnapshot> = {};
+      let hasLive = false;
       for (const q of res.quotes) {
-        next[q.symbol] = q;
+        if (q.market === 'CRYPTO') {
+          next[q.symbol] = q;
+          if (q.status === 'LIVE') hasLive = true;
+        }
       }
       setQuotesMap(next);
+      if (hasLive) {
+        setMarketDataStatus((prev) => (prev === 'UNAVAILABLE' ? 'LIVE' : prev));
+        setMarketStatusReason(null);
+      } else {
+        setMarketDataStatus('UNAVAILABLE');
+        setMarketStatusReason('Market Data Unavailable: No live crypto quotes returned.');
+      }
     } catch (err) {
-      setQuotesError(err instanceof Error ? err.message : 'Failed to fetch market quotes.');
+      setMarketDataStatus('UNAVAILABLE');
+      const msg = err instanceof Error ? err.message : 'Failed to fetch market quotes.';
+      setMarketStatusReason(msg);
+      setQuotesError(msg);
     } finally {
       setQuotesLoading(false);
     }
@@ -453,6 +510,11 @@ export function App() {
     tf: Timeframe,
     range: HistoricalRangePreset = historicalRange
   ) {
+    if (symbolAbortRef.current) {
+      symbolAbortRef.current.abort();
+    }
+    const abortCtrl = new AbortController();
+    symbolAbortRef.current = abortCtrl;
     const reqId = ++symbolReqIdRef.current;
     setChartLoading(true);
     setChartError(null);
@@ -462,20 +524,39 @@ export function App() {
     setLiveBarUpdate(null);
     try {
       const [cRes, iRes, obRes] = await Promise.all([
-        api.getCandles(symbol, tf, { range }),
-        api.getIndicators(symbol, tf),
-        api.getOrderBook(symbol),
+        api.getCandles(symbol, tf, { range, signal: abortCtrl.signal }),
+        api.getIndicators(symbol, tf, abortCtrl.signal),
+        api.getOrderBook(symbol, abortCtrl.signal),
       ]);
-      if (reqId !== symbolReqIdRef.current) return;
+      if (abortCtrl.signal.aborted || reqId !== symbolReqIdRef.current) return;
       setCandles(cRes);
       setIndicators(iRes.bundle);
       setOrderBook(obRes);
+      if (cRes.status !== 'LIVE' || cRes.bars.length === 0) {
+        setMarketDataStatus('UNAVAILABLE');
+        const reason =
+          cRes.message || 'Market Data Unavailable: Empty historical candle response.';
+        setMarketStatusReason(reason);
+        setChartError(reason);
+      } else {
+        setMarketDataStatus((prev) => (prev === 'UNAVAILABLE' ? 'LIVE' : prev));
+        setMarketStatusReason(null);
+      }
     } catch (err) {
-      if (reqId !== symbolReqIdRef.current) return;
+      if (
+        abortCtrl.signal.aborted ||
+        reqId !== symbolReqIdRef.current ||
+        (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'REQUEST_ABORTED')
+      ) {
+        return;
+      }
       setCandles(null);
       setIndicators(null);
       setOrderBook(null);
-      setChartError(err instanceof Error ? err.message : 'Unable to load chart candles.');
+      const reason = err instanceof Error ? err.message : 'Unable to load chart candles.';
+      setMarketDataStatus('UNAVAILABLE');
+      setMarketStatusReason(reason);
+      setChartError(reason);
     } finally {
       if (reqId === symbolReqIdRef.current) {
         setChartLoading(false);
@@ -558,22 +639,38 @@ export function App() {
     setShowAiPanel(true);
     setRightTab('AI');
 
+    const reqSymbol = selectedSymbol;
+    const reqTimeframe = timeframe;
     const requestId =
       typeof crypto !== 'undefined' && crypto.randomUUID
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
     try {
-      const res = await api.analyzeMarket(selectedSymbol, timeframe, requestId);
-      setAiAnalysis(res.analysis);
-      setAiDrawingsActive(true);
-      setShowAiLevels(true);
-      setShowAiTp1(true);
-      setShowAiTp2(true);
-      setShowAiSl(true);
-      setShowAiBoxes(true);
-      setAiDrawingNotice(null);
-      setAiAnalysisRunSeq((n) => n + 1);
+      const res = await api.analyzeMarket(reqSymbol, reqTimeframe, requestId);
+      const store = readPersistedAiStore();
+      store.bySymbol[getAiStoreKey(reqSymbol, reqTimeframe)] = {
+        analysis: res.analysis,
+        drawingsActive: true,
+        showLevels: true,
+        showTp1: true,
+        showTp2: true,
+        showSl: true,
+        showBoxes: true,
+      };
+      writePersistedAiStore(store);
+
+      if (selectedSymbolRef.current === reqSymbol && timeframeRef.current === reqTimeframe) {
+        setAiAnalysis(res.analysis);
+        setAiDrawingsActive(true);
+        setShowAiLevels(true);
+        setShowAiTp1(true);
+        setShowAiTp2(true);
+        setShowAiSl(true);
+        setShowAiBoxes(true);
+        setAiDrawingNotice(null);
+        setAiAnalysisRunSeq((n) => n + 1);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to run AI analysis.';
       setAiError(msg);
@@ -593,7 +690,9 @@ export function App() {
     refreshUser();
     api
       .getCatalog()
-      .then((res) => setCatalog(res.instruments))
+      .then((res) =>
+        setCatalog(res.instruments.filter((inst) => inst.market === 'CRYPTO'))
+      )
       .catch(() => { });
     refreshQuotes();
   }, []);
@@ -672,16 +771,17 @@ export function App() {
     }
     const t = setTimeout(() => {
       api
-        .searchMarkets(q)
-        .then((res) => setRemoteSearchResults(res.instruments))
+        .searchMarkets(q, 'CRYPTO')
+        .then((res) =>
+          setRemoteSearchResults(res.instruments.filter((inst) => inst.market === 'CRYPTO'))
+        )
         .catch(() => setRemoteSearchResults(null));
     }, 180);
     return () => clearTimeout(t);
   }, [topSearch]);
 
   useEffect(() => {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
+    const wsUrl = getWebSocketUrl();
     let ws: WebSocket | null = null;
     let connectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -703,10 +803,15 @@ export function App() {
 
     function scheduleReconnect(reason: string) {
       if (disposed) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setWsStatus('DISCONNECTED');
+        return;
+      }
       const baseDelay = Math.min(30000, Math.pow(2, Math.min(attempt, 4)) * 1000 + 500);
       const jitter = Math.floor(Math.random() * 400);
       const delayMs = baseDelay + jitter;
       attempt += 1;
+      setWsStatus('RECONNECTING');
       console.warn(`[TradePilot WS] ${reason}; reconnecting in ${delayMs}ms (attempt ${attempt})`);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {
@@ -720,9 +825,9 @@ export function App() {
       }
       const controller = new AbortController();
       healthAbortController = controller;
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
       try {
-        const res = await fetch('/api/health', {
+        const res = await fetch(getApiUrl('/health'), {
           method: 'GET',
           cache: 'no-store',
           signal: controller.signal,
@@ -765,6 +870,7 @@ export function App() {
         return;
       }
 
+      setWsStatus(attempt > 0 ? 'RECONNECTING' : 'CONNECTING');
       isConnectingAttempt = true;
       try {
         const healthy = await isBackendHealthy();
@@ -797,7 +903,13 @@ export function App() {
           lastServerActivity = Date.now();
           lastSentSubRef.current = null;
           setWsConnected(true);
+          setWsStatus('CONNECTED');
           console.info(`[TradePilot WS] Connected (${wsUrl})${wasReconnect ? ' [reconnected]' : ''}`);
+
+          const sessionToken = getStoredSessionToken();
+          if (sessionToken) {
+            socket.send(JSON.stringify({ type: 'AUTH', token: sessionToken }));
+          }
 
           const activeSym = selectedSymbolRef.current;
           const activeTf = timeframeRef.current;
@@ -815,6 +927,7 @@ export function App() {
           }, 25000);
 
           if (wasReconnect) {
+            void refreshQuotes();
             // Reconcile missed recent candles via REST without resetting zoom or drawings
             api
               .getCandles(activeSym, activeTf, { limit: 60 })
@@ -845,6 +958,7 @@ export function App() {
             lastSentSubRef.current = null;
           }
           setWsConnected(false);
+          setWsStatus('DISCONNECTED');
           if (disposed) return;
 
           scheduleReconnect(`Closed (code=${evt.code})`);
@@ -853,6 +967,7 @@ export function App() {
         socket.onerror = () => {
           if (disposed) return;
           setWsConnected(false);
+          setWsStatus('DISCONNECTED');
           console.warn('[TradePilot WS] Socket error encountered.');
         };
 
@@ -861,6 +976,8 @@ export function App() {
           try {
             const msg = JSON.parse(evt.data) as {
               type: string;
+              status?: 'CONNECTING' | 'LIVE' | 'UNAVAILABLE';
+              reason?: string | null;
               quotes?: QuoteSnapshot[];
               symbol?: string;
               timeframe?: Timeframe;
@@ -874,7 +991,14 @@ export function App() {
             if (msg.type === 'HEARTBEAT' || msg.type === 'PONG' || msg.type === 'WELCOME') {
               return;
             }
+            if (msg.type === 'MARKET_STATUS' && msg.status) {
+              setMarketDataStatus(msg.status);
+              setMarketStatusReason(msg.reason ?? null);
+              return;
+            }
             if (msg.type === 'QUOTES_UPDATE' && msg.quotes) {
+              setMarketDataStatus('LIVE');
+              setMarketStatusReason(null);
               for (const q of msg.quotes) {
                 pendingQuotePatches[q.symbol] = q;
               }
@@ -897,6 +1021,8 @@ export function App() {
                 });
               }
             } else if (msg.type === 'CANDLE_UPDATE' && msg.symbol && msg.timeframe && msg.bar) {
+              setMarketDataStatus('LIVE');
+              setMarketStatusReason(null);
               pendingCandle = {
                 symbol: msg.symbol,
                 timeframe: msg.timeframe,
@@ -950,7 +1076,10 @@ export function App() {
               const evtId = msg.event.id;
               if (!evtId || !handledAlertEventIdsRef.current.has(evtId)) {
                 if (evtId) handledAlertEventIdsRef.current.add(evtId);
-                setAlertToast(msg.event.message);
+                setAlertToast({
+                  title: 'Price Alert Triggered',
+                  message: msg.event.message,
+                });
                 setTimeout(() => setAlertToast(null), 8000);
               }
             }
@@ -963,6 +1092,47 @@ export function App() {
       }
     }
 
+    function handleVisibilityOrOnline() {
+      if (disposed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      const activeSocket = wsRef.current;
+      if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+        activeSocket.send(JSON.stringify({ type: 'PING' }));
+        lastSentSubRef.current = null;
+        sendCandleSubscription(activeSocket, selectedSymbolRef.current, timeframeRef.current);
+        if (Date.now() - lastQuoteRefreshAtRef.current >= 4000) {
+          void refreshQuotes();
+        }
+        return;
+      }
+
+      if (!isConnectingAttempt && (!activeSocket || activeSocket.readyState !== WebSocket.CONNECTING)) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        attempt = 0;
+        setWsStatus('RECONNECTING');
+        void connect();
+      }
+    }
+
+    function handleOffline() {
+      if (disposed) return;
+      stopTimers();
+      setWsConnected(false);
+      setWsStatus('DISCONNECTED');
+      if (wsRef.current) {
+        wsRef.current.close(4001, 'Browser offline');
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+    window.addEventListener('online', handleVisibilityOrOnline);
+    window.addEventListener('offline', handleOffline);
+
     // Small defer prevents React 19 StrictMode dev double-mount from aborting mid-handshake (ECONNABORTED/ECONNRESET)
     connectTimer = setTimeout(() => {
       void connect();
@@ -970,6 +1140,9 @@ export function App() {
 
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+      window.removeEventListener('online', handleVisibilityOrOnline);
+      window.removeEventListener('offline', handleOffline);
       stopTimers();
       if (wsFlushRafId !== null) {
         cancelAnimationFrame(wsFlushRafId);
@@ -990,10 +1163,11 @@ export function App() {
   }, [user?.id, wsAttempt]);
 
   const topSearchMatches = useMemo(() => {
-    if (remoteSearchResults) return remoteSearchResults;
+    if (remoteSearchResults) return remoteSearchResults.filter((c) => c.market === 'CRYPTO');
     const q = topSearch.trim().toLowerCase();
-    if (!q) return catalog.slice(0, 10);
-    return catalog.filter(
+    const cryptoCatalog = catalog.filter((c) => c.market === 'CRYPTO');
+    if (!q) return cryptoCatalog.slice(0, 10);
+    return cryptoCatalog.filter(
       (c) =>
         c.symbol.toLowerCase().includes(q) ||
         c.displayName.toLowerCase().includes(q) ||
@@ -1002,11 +1176,12 @@ export function App() {
   }, [catalog, topSearch, remoteSearchResults]);
 
   const watchlistInstruments = useMemo(() => {
+    const cryptoCatalog = catalog.filter((inst) => inst.market === 'CRYPTO');
     if (watchlistFilterOnly) {
-      return catalog.filter((inst) => watchlist.has(inst.symbol));
+      return cryptoCatalog.filter((inst) => watchlist.has(inst.symbol));
     }
-    return catalog.filter((inst) => inst.market === marketCategory);
-  }, [catalog, marketCategory, watchlistFilterOnly, watchlist]);
+    return cryptoCatalog;
+  }, [catalog, watchlistFilterOnly, watchlist]);
 
   const selectedInstrument = useMemo(
     () =>
@@ -1029,11 +1204,13 @@ export function App() {
 
   const freshnessStatus: 'LIVE' | 'DELAYED' | 'DISCONNECTED' | 'UNCONFIGURED' = !wsConnected
     ? 'DISCONNECTED'
-    : !selectedQuote || selectedQuote.status === 'UNCONFIGURED_LICENSED_FEED'
-      ? 'UNCONFIGURED'
-      : selectedQuote.status !== 'LIVE'
-        ? 'DISCONNECTED'
-        : 'LIVE';
+    : marketDataStatus === 'UNAVAILABLE'
+      ? 'DISCONNECTED'
+      : !selectedQuote || selectedQuote.status === 'UNCONFIGURED_LICENSED_FEED'
+        ? 'UNCONFIGURED'
+        : selectedQuote.status !== 'LIVE'
+          ? 'DISCONNECTED'
+          : 'LIVE';
   const freshnessSeconds: number | null = null;
 
   const supportedTimeframes = useMemo(
@@ -1126,7 +1303,10 @@ export function App() {
         const msg = `${alert.symbol} ${directionText} ${alert.threshold} (real price: ${liveTickPrice} ${currency})`;
         delete nextMap[alert.symbol];
         changed = true;
-        setAlertToast(msg);
+        setAlertToast({
+          title: 'Price Alert Triggered',
+          message: msg,
+        });
         setTimeout(() => setAlertToast(null), 8000);
         void playAlertNotificationSound();
       } else if (liveTickPrice !== alert.threshold && baseline !== liveTickPrice) {
@@ -1192,8 +1372,31 @@ export function App() {
     historicalRange,
   };
 
+  function restoreAiStateForSymbolTimeframe(symbol: string, tf: Timeframe) {
+    const saved = findSavedAiEntry(readPersistedAiStore(), symbol, tf);
+    if (saved?.analysis && saved.analysis.symbol === symbol && saved.analysis.timeframe === tf) {
+      setAiAnalysis(saved.analysis);
+      setAiDrawingsActive(saved.drawingsActive);
+      setShowAiLevels(saved.showLevels);
+      setShowAiTp1(saved.showTp1);
+      setShowAiTp2(saved.showTp2);
+      setShowAiSl(saved.showSl);
+      setShowAiBoxes(saved.showBoxes);
+    } else {
+      setAiAnalysis(null);
+      setAiDrawingsActive(true);
+      setShowAiLevels(true);
+      setShowAiTp1(true);
+      setShowAiTp2(true);
+      setShowAiSl(true);
+      setShowAiBoxes(true);
+    }
+    setAiDrawingNotice(null);
+  }
+
   const onChartTimeframeChange = useCallback((tf: Timeframe) => {
     setFocusTimestamp(null);
+    restoreAiStateForSymbolTimeframe(chartHandlersRef.current.selectedSymbol, tf);
     setTimeframe(tf);
   }, []);
   const onChartHistoricalRangeChange = useCallback((r: HistoricalRangePreset) => {
@@ -1276,9 +1479,10 @@ export function App() {
         : supportedTimeframes.includes('4h')
           ? '4h'
           : supportedTimeframes[0];
+      restoreAiStateForSymbolTimeframe(selectedSymbol, fallback);
       setTimeframe(fallback);
     }
-  }, [supportedTimeframes, timeframe]);
+  }, [supportedTimeframes, timeframe, selectedSymbol]);
 
   function handleHideAiDrawings() {
     setShowAiLevels(false);
@@ -1304,12 +1508,16 @@ export function App() {
     setAiDrawingNotice('AI chart drawings removed. Analysis report & manual drawings preserved.');
   }
 
-  // Persist AI analysis & drawing visibility state across timeframe switches & page refresh
+  // Persist AI analysis & drawing visibility state separately per (symbol, timeframe) across switches & refresh
   useEffect(() => {
     const store = readPersistedAiStore();
     store.autoHideMs = aiAutoHideMs;
-    if (aiAnalysis && aiAnalysis.symbol === selectedSymbol) {
-      store.bySymbol[selectedSymbol] = {
+    if (
+      aiAnalysis &&
+      aiAnalysis.symbol === selectedSymbol &&
+      aiAnalysis.timeframe === timeframe
+    ) {
+      store.bySymbol[getAiStoreKey(selectedSymbol, timeframe)] = {
         analysis: aiAnalysis,
         drawingsActive: aiDrawingsActive,
         showLevels: showAiLevels,
@@ -1322,6 +1530,7 @@ export function App() {
     writePersistedAiStore(store);
   }, [
     selectedSymbol,
+    timeframe,
     aiAnalysis,
     aiDrawingsActive,
     showAiLevels,
@@ -1349,6 +1558,7 @@ export function App() {
       !anyAiVisible ||
       !aiAnalysis ||
       aiAnalysis.symbol !== selectedSymbol ||
+      aiAnalysis.timeframe !== timeframe ||
       aiAnalysis.signal === 'WAIT'
     ) {
       return;
@@ -1364,6 +1574,7 @@ export function App() {
     aiDrawingsActive,
     aiAnalysis,
     selectedSymbol,
+    timeframe,
     showAiLevels,
     showAiTp1,
     showAiTp2,
@@ -1389,25 +1600,7 @@ export function App() {
     if (inst) setMarketCategory(inst.market);
     setFocusTimestamp(null);
     setSelectedSymbol(resolvedSymbol);
-    const saved = readPersistedAiStore().bySymbol[resolvedSymbol];
-    if (saved?.analysis) {
-      setAiAnalysis(saved.analysis);
-      setAiDrawingsActive(saved.drawingsActive);
-      setShowAiLevels(saved.showLevels);
-      setShowAiTp1(saved.showTp1);
-      setShowAiTp2(saved.showTp2);
-      setShowAiSl(saved.showSl);
-      setShowAiBoxes(saved.showBoxes);
-    } else {
-      setAiAnalysis(null);
-      setAiDrawingsActive(true);
-      setShowAiLevels(true);
-      setShowAiTp1(true);
-      setShowAiTp2(true);
-      setShowAiSl(true);
-      setShowAiBoxes(true);
-    }
-    setAiDrawingNotice(null);
+    restoreAiStateForSymbolTimeframe(resolvedSymbol, timeframe);
     setSearchDropdownOpen(false);
     setTopSearch('');
     if (goDashboard) setActiveNav('DASHBOARD');
@@ -1675,7 +1868,7 @@ export function App() {
   }
 
   function formatDisplayPrice(q?: QuoteSnapshot): string {
-    if (!q || q.status !== 'LIVE' || q.price === null) return 'Key Req.';
+    if (!q || q.status !== 'LIVE' || q.price === null) return '—';
     if (q.market === 'CRYPTO' && showInrForCrypto && q.inrPrice !== null) {
       return `₹${q.inrPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
     }
@@ -1759,8 +1952,8 @@ export function App() {
               setSearchDropdownOpen(true);
             }}
             onClear={() => setTopSearch('')}
-            placeholder={`Search coins & stocks (Active: ${selectedInstrument.symbol})...`}
-            aria-label="Global instrument search"
+            placeholder={`Search cryptocurrencies (Active: ${selectedInstrument.symbol})...`}
+            aria-label="Global cryptocurrency search"
           />
 
           {searchDropdownOpen && (
@@ -1800,7 +1993,7 @@ export function App() {
                         >
                           {q?.changePercent !== null && q?.changePercent !== undefined
                             ? `${q.changePercent >= 0 ? '+' : ''}${q.changePercent.toFixed(2)}%`
-                            : 'Licensed Key'}
+                            : '—'}
                         </div>
                       </div>
                     </button>
@@ -1830,6 +2023,9 @@ export function App() {
 
           <LiveFreshnessBadge
             wsConnected={wsConnected}
+            wsStatus={wsStatus}
+            marketDataStatus={marketDataStatus}
+            marketStatusReason={marketStatusReason}
             quoteStatus={selectedQuote?.status}
             latestUpdateIso={latestUpdateIso}
           />
@@ -1943,16 +2139,32 @@ export function App() {
         </div>
       </header>
 
-      {/* Disconnected WebSocket Banner */}
-      {!wsConnected && (
-        <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 flex items-center justify-between gap-3 text-xs text-amber-500">
+      {/* Connection & Market Data Status Banner */}
+      {(wsStatus === 'DISCONNECTED' ||
+        wsStatus === 'RECONNECTING' ||
+        (wsStatus === 'CONNECTED' && marketDataStatus === 'UNAVAILABLE')) && (
+        <div
+          data-testid="connection-status-banner"
+          className={`border-b px-4 py-2 flex items-center justify-between gap-3 text-xs ${
+            wsStatus === 'CONNECTED' && marketDataStatus === 'UNAVAILABLE'
+              ? 'border-rose-500/35 bg-rose-500/10 text-rose-400'
+              : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+          }`}
+        >
           <span>
-            Live WebSocket stream disconnected. Quotes may be stale until connection is restored.
+            {wsStatus === 'CONNECTED' && marketDataStatus === 'UNAVAILABLE'
+              ? marketStatusReason ||
+                'Market Data Unavailable: Live market provider feed is currently unreachable.'
+              : wsStatus === 'RECONNECTING'
+                ? 'Reconnecting to live WebSocket stream...'
+                : 'Live WebSocket stream disconnected. Quotes may be stale until connection is restored.'}
           </span>
           <button
             onClick={() => {
+              setWsStatus('RECONNECTING');
               setWsAttempt((n) => n + 1);
               refreshQuotes();
+              void loadSymbolDetails(selectedSymbol, timeframe);
             }}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 font-medium cursor-pointer"
           >
@@ -1967,8 +2179,8 @@ export function App() {
         <div className="fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border border-amber-500/40 tp-surface p-4 shadow-2xl flex items-start gap-3">
           <Bell className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
           <div className="text-xs tp-text flex-1">
-            <div className="font-semibold text-amber-500 mb-0.5">Price Alert Triggered</div>
-            <div>{alertToast}</div>
+            <div className="font-semibold text-amber-500 mb-0.5">{alertToast.title}</div>
+            <div>{alertToast.message}</div>
           </div>
           <button onClick={() => setAlertToast(null)} className="tp-dim hover:tp-text cursor-pointer">
             <X className="w-4 h-4" />
@@ -2135,7 +2347,7 @@ export function App() {
                       </div>
                     </div>
 
-                    {!watchlistFilterOnly && (
+                    {!watchlistFilterOnly && MARKET_TABS.length > 1 && (
                       <div className="grid grid-cols-4 gap-1">
                         {MARKET_TABS.map((tab) => (
                           <button
@@ -2202,7 +2414,7 @@ export function App() {
                                 >
                                   {pct !== null && pct !== undefined
                                     ? `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`
-                                    : 'Key Req.'}
+                                    : '—'}
                                 </div>
                               </div>
                             </button>
@@ -2276,6 +2488,9 @@ export function App() {
                     activeSymbolAlert={activeAlertsBySymbol[selectedSymbol] ?? null}
                     onSaveSymbolAlert={onChartSaveSymbolAlert}
                     onClearSymbolAlert={onChartClearSymbolAlert}
+                    quotesMap={quotesMap}
+                    showInrForCrypto={showInrForCrypto}
+                    onSelectSymbolFromSlider={onSelectorSelectSymbol}
                   />
                 </section>
 
@@ -2425,6 +2640,10 @@ export function App() {
           if (u.role === 'admin') {
             setPremiumModalOpen(false);
             setActiveNav((prev) => (prev === 'SUBSCRIPTION' ? 'ADMIN_SECURITY' : prev));
+          }
+          const sessionToken = getStoredSessionToken();
+          if (sessionToken && wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: 'AUTH', token: sessionToken }));
           }
           refreshUser();
           refreshQuotes();

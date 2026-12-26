@@ -130,7 +130,12 @@ export const AiAnalysisPanel = memo(function AiAnalysisPanel({
     });
   }
 
-  const activeAnalysis = analysis && analysis.symbol === instrument.symbol ? analysis : null;
+  const activeAnalysis =
+    analysis &&
+    analysis.symbol === instrument.symbol &&
+    analysis.timeframe === timeframe
+      ? analysis
+      : null;
   const geometryCheck = activeAnalysis ? validateAiTradeGeometry(activeAnalysis) : null;
   const credits = user?.subscription.credits;
   const isPaidActive = Boolean(user?.subscription.isPaidActive);

@@ -26,7 +26,7 @@ export function WatchlistView({
         <Star className="w-8 h-8 text-amber-500 mx-auto mb-3" />
         <h3 className="text-base font-semibold tp-text mb-1">Personal Market Watchlist</h3>
         <p className="text-sm tp-muted mb-4">
-          Sign in to sync your starred Crypto, NSE, BSE, and Index instruments across sessions.
+          Sign in to sync your starred cryptocurrencies across sessions.
         </p>
         <button
           onClick={onRequireAuth}
@@ -38,7 +38,9 @@ export function WatchlistView({
     );
   }
 
-  const starred = catalog.filter((inst) => watchlist.has(inst.symbol));
+  const starred = catalog.filter(
+    (inst) => inst.market === 'CRYPTO' && watchlist.has(inst.symbol)
+  );
 
   return (
     <div className="rounded-xl border tp-surface p-5 space-y-4">
@@ -75,7 +77,7 @@ export function WatchlistView({
                   <div className="mt-2 font-mono text-sm font-semibold tp-text">
                     {q?.status === 'LIVE' && q.price !== null
                       ? `${q.currency === 'INR' ? '₹' : '$'}${q.price.toLocaleString()}`
-                      : 'Licensed Feed Req.'}
+                      : 'Unavailable'}
                   </div>
                 </div>
 

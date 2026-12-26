@@ -9,7 +9,16 @@ import {
   type ConfirmationResult,
 } from 'firebase/auth';
 
-const firebaseConfig = {
+export interface FirebasePublicWebConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId: string;
+}
+
+const runtimeConfig: FirebasePublicWebConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY?.trim() || '',
   authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN?.trim() || '',
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID?.trim() || '',
@@ -18,14 +27,32 @@ const firebaseConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID?.trim() || '',
 };
 
+export function applyRuntimeFirebaseConfig(cfg?: FirebasePublicWebConfig | null): void {
+  if (!cfg || isFirebaseClientConfigured()) return;
+  if (
+    cfg.apiKey &&
+    cfg.authDomain &&
+    cfg.projectId &&
+    cfg.appId &&
+    !cfg.apiKey.includes('your-firebase-')
+  ) {
+    runtimeConfig.apiKey = cfg.apiKey;
+    runtimeConfig.authDomain = cfg.authDomain;
+    runtimeConfig.projectId = cfg.projectId;
+    runtimeConfig.storageBucket = cfg.storageBucket || '';
+    runtimeConfig.messagingSenderId = cfg.messagingSenderId || '';
+    runtimeConfig.appId = cfg.appId;
+  }
+}
+
 export function isFirebaseClientConfigured(): boolean {
   return Boolean(
-    firebaseConfig.apiKey &&
-      firebaseConfig.authDomain &&
-      firebaseConfig.projectId &&
-      firebaseConfig.appId &&
-      !firebaseConfig.apiKey.includes('your-firebase-') &&
-      !firebaseConfig.projectId.includes('your-firebase-')
+    runtimeConfig.apiKey &&
+      runtimeConfig.authDomain &&
+      runtimeConfig.projectId &&
+      runtimeConfig.appId &&
+      !runtimeConfig.apiKey.includes('your-firebase-') &&
+      !runtimeConfig.projectId.includes('your-firebase-')
   );
 }
 
@@ -36,7 +63,7 @@ let activeRecaptcha: RecaptchaVerifier | null = null;
 export function getFirebaseClientAuth(): Auth | null {
   if (!isFirebaseClientConfigured()) return null;
   if (!cachedApp) {
-    cachedApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    cachedApp = getApps().length > 0 ? getApp() : initializeApp(runtimeConfig);
   }
   if (!cachedAuth) {
     cachedAuth = getAuth(cachedApp);
@@ -69,7 +96,9 @@ export function formatFirebasePhoneError(err: unknown): string {
       return 'Please enter a valid mobile number.';
     case 'auth/too-many-requests':
     case 'auth/quota-exceeded':
-      return 'Too many SMS OTP attempts via Firebase. Please wait before trying again.';
+      return 'SMS OTP quota exceeded or too many attempts via Firebase. Check Firebase SMS quota or wait before retrying.';
+    case 'auth/billing-not-enabled':
+      return 'Firebase Phone SMS requires billing (Blaze plan) enabled for SMS delivery in your Firebase project, or configure TWILIO_* / MSG91_* in backend env.';
     case 'auth/invalid-verification-code':
       return 'Incorrect OTP code. Please check the SMS received on your phone.';
     case 'auth/code-expired':
@@ -77,9 +106,12 @@ export function formatFirebasePhoneError(err: unknown): string {
     case 'auth/operation-not-allowed':
       return 'Phone Authentication is not enabled in Firebase Console -> Authentication -> Sign-in method.';
     case 'auth/unauthorized-domain':
-      return 'This website domain is not authorized in Firebase Console -> Authentication -> Settings -> Authorized domains.';
+      return `Domain "${typeof window !== 'undefined' ? window.location.hostname : 'this host'}" is not authorized in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+    case 'auth/app-not-authorized':
+    case 'auth/invalid-app-credential':
     case 'auth/captcha-check-failed':
-      return 'reCAPTCHA verification failed. Please reload and try again.';
+    case 'auth/missing-client-identifier':
+      return 'Firebase reCAPTCHA / App verification failed. Verify Authorized Domains and API key restrictions in Firebase Console.';
     case 'auth/network-request-failed':
       return 'Network error while contacting Firebase Authentication. Check your internet connection.';
     default:
@@ -94,7 +126,7 @@ export async function sendFirebasePhoneOtp(
   const clientAuth = getFirebaseClientAuth();
   if (!clientAuth) {
     throw new Error(
-      'Firebase Phone SDK is not configured. Set VITE_FIREBASE_* variables in client/.env.'
+      'Firebase Phone SDK is not configured. Set VITE_FIREBASE_* variables in client/.env or Render environment variables.'
     );
   }
 
@@ -103,9 +135,14 @@ export async function sendFirebasePhoneOtp(
   if (!container) {
     throw new Error('Firebase reCAPTCHA container not found in DOM.');
   }
+  // Always mount RecaptchaVerifier inside a fresh child node to avoid
+  // "reCAPTCHA has already been rendered in this element" on resend/retry.
   container.innerHTML = '';
+  const slot = document.createElement('div');
+  slot.id = `tp-recaptcha-slot-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  container.appendChild(slot);
 
-  const verifier = new RecaptchaVerifier(clientAuth, recaptchaContainerId, {
+  const verifier = new RecaptchaVerifier(clientAuth, slot, {
     size: 'invisible',
   });
   activeRecaptcha = verifier;

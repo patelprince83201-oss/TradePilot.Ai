@@ -1,5 +1,5 @@
 // Load and validate environment configuration before importing local services/routes.
-import { config } from './config.js';
+import { config, isOriginAllowed } from './config.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,10 +7,10 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
-import rateLimit from 'express-rate-limit';
 import { initDatabase } from './db.js';
+import { createApiRateLimiters } from './middleware/rateLimiters.js';
 import { attachUser } from './security.js';
-import { verifyEmailProviderOnStartup } from './services/authService.js';
+import { getActiveSmsProviderStatus, verifyEmailProviderOnStartup } from './services/authService.js';
 import { initializeFirebaseAdminOnStartup } from './services/firebaseAdminService.js';
 import { authRouter } from './routes/auth.js';
 import { marketsRouter } from './routes/markets.js';
@@ -18,6 +18,7 @@ import { connectionsRouter } from './routes/connections.js';
 import { alertsRouter } from './routes/alerts.js';
 import { notificationsRouter } from './routes/notifications.js';
 import { setOnAlertsTriggeredHandler } from './services/alertEngine.js';
+import { startBackgroundAlertMonitor } from './services/alertMonitorService.js';
 import { dispatchNotificationsForTriggeredAlerts } from './services/notificationService.js';
 import { backtestRouter } from './routes/backtest.js';
 import { paperRouter } from './routes/paper.js';
@@ -62,11 +63,17 @@ app.use(
   })
 );
 app.use(telemetryMiddleware);
-app.use(
+app.use((req, res, next) =>
   cors({
-    origin: config.clientOrigin,
+    origin(origin, callback) {
+      if (isOriginAllowed(origin, req.get('host'))) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
     credentials: true,
-  })
+  })(req, res, next)
 );
 app.use(
   express.json({
@@ -77,15 +84,11 @@ app.use(
   })
 );
 app.use(cookieParser());
-app.use(
-  rateLimit({
-    windowMs: 60 * 1000,
-    limit: 240,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-  })
-);
 app.use(attachUser);
+
+const { marketReadRateLimiter, generalApiRateLimiter } = createApiRateLimiters();
+app.use('/api', marketReadRateLimiter);
+app.use('/api', generalApiRateLimiter);
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -140,6 +143,7 @@ app.use(
 
 const server = http.createServer(app);
 const cleanupWs = attachWebSocketServer(server);
+const cleanupAlertMonitor = startBackgroundAlertMonitor(5000);
 
 server.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EADDRINUSE') {
@@ -171,6 +175,12 @@ server.listen(config.port, config.host, () => {
       `[TradePilot Firebase Warning] (${firebaseDiag.status}; envFilesLoaded=${firebaseDiag.envFilesLoaded}, projectId=${firebaseDiag.hasProjectId}, clientEmail=${firebaseDiag.hasClientEmail}, privateKey=${firebaseDiag.hasPrivateKey}, serviceAccountJson=${firebaseDiag.hasServiceAccountJson}) ${firebaseDiag.detail}`
     );
   }
+  const smsDiag = getActiveSmsProviderStatus();
+  if (smsDiag.configured) {
+    console.log(`[TradePilot SMS] Active real SMS OTP provider: ${smsDiag.provider.toUpperCase()}`);
+  } else {
+    console.warn(`[TradePilot SMS Warning] ${smsDiag.reason || 'No SMS OTP provider configured.'}`);
+  }
 });
 
 let shuttingDown = false;
@@ -178,6 +188,7 @@ function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.info(`[TradePilot] Received ${signal}; closing WebSocket and HTTP servers cleanly.`);
+  cleanupAlertMonitor();
   cleanupWs();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2500).unref();

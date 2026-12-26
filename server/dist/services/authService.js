@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { Resend } from 'resend';
-import { config, getLiveEmailDeliveryConfig, isValidResendApiKeyFormat, stripWrappingQuotes, } from '../config.js';
+import { config, getLiveEmailDeliveryConfig, getLiveSmsDeliveryConfig, getPublicFirebaseWebConfig, isValidResendApiKeyFormat, stripWrappingQuotes, } from '../config.js';
 import { db } from '../db.js';
 import { hashOtp, sha256Hex, signSessionToken, signVerificationToken, verifyOtpHash, } from '../security.js';
 import { getFirebaseAdminConfigStatus } from './firebaseAdminService.js';
@@ -323,6 +323,227 @@ async function deliverEmailOtp(email, otp, purpose) {
         purpose,
     });
 }
+export function getActiveSmsProviderStatus() {
+    const smsCfg = getLiveSmsDeliveryConfig();
+    const fbStatus = getFirebaseAdminConfigStatus();
+    if (fbStatus.source === 'test_verifier') {
+        return {
+            configured: true,
+            provider: 'firebase',
+            firebaseProjectId: fbStatus.projectId,
+        };
+    }
+    if (smsCfg.smsProvider === 'disabled') {
+        return {
+            configured: false,
+            provider: 'none',
+            firebaseProjectId: fbStatus.projectId,
+            reason: 'SMS OTP authentication is disabled on the server.',
+        };
+    }
+    const twilioReady = Boolean(otpTestTransport?.twilioSmsSend ||
+        (smsCfg.twilioAccountSid && smsCfg.twilioAuthToken && smsCfg.twilioFromNumber));
+    const msg91Ready = Boolean(otpTestTransport?.msg91SmsSend || (smsCfg.msg91AuthKey && smsCfg.msg91TemplateId));
+    const firebaseReady = fbStatus.configured;
+    if (smsCfg.smsProvider === 'twilio') {
+        if (twilioReady) {
+            return { configured: true, provider: 'twilio', firebaseProjectId: fbStatus.projectId };
+        }
+        const missing = [];
+        if (!smsCfg.twilioAccountSid)
+            missing.push('TWILIO_ACCOUNT_SID');
+        if (!smsCfg.twilioAuthToken)
+            missing.push('TWILIO_AUTH_TOKEN');
+        if (!smsCfg.twilioFromNumber)
+            missing.push('TWILIO_FROM_NUMBER');
+        return {
+            configured: false,
+            provider: 'none',
+            firebaseProjectId: fbStatus.projectId,
+            reason: `Twilio SMS OTP is not configured (${missing.join(', ')} missing).`,
+        };
+    }
+    if (smsCfg.smsProvider === 'msg91') {
+        if (msg91Ready) {
+            return { configured: true, provider: 'msg91', firebaseProjectId: fbStatus.projectId };
+        }
+        const missing = [];
+        if (!smsCfg.msg91AuthKey)
+            missing.push('MSG91_AUTH_KEY');
+        if (!smsCfg.msg91TemplateId)
+            missing.push('MSG91_TEMPLATE_ID');
+        return {
+            configured: false,
+            provider: 'none',
+            firebaseProjectId: fbStatus.projectId,
+            reason: `MSG91 SMS OTP is not configured (${missing.join(', ')} missing).`,
+        };
+    }
+    if (smsCfg.smsProvider === 'firebase') {
+        if (firebaseReady) {
+            return { configured: true, provider: 'firebase', firebaseProjectId: fbStatus.projectId };
+        }
+        return {
+            configured: false,
+            provider: 'none',
+            firebaseProjectId: fbStatus.projectId,
+            reason: fbStatus.reason || 'Firebase Phone authentication is not configured.',
+        };
+    }
+    // 'auto': prefer explicitly injected test transport or configured Twilio / MSG91 / Firebase
+    if (otpTestTransport?.twilioSmsSend || (twilioReady && !firebaseReady)) {
+        return { configured: true, provider: 'twilio', firebaseProjectId: fbStatus.projectId };
+    }
+    if (otpTestTransport?.msg91SmsSend || (msg91Ready && !firebaseReady)) {
+        return { configured: true, provider: 'msg91', firebaseProjectId: fbStatus.projectId };
+    }
+    if (twilioReady) {
+        return { configured: true, provider: 'twilio', firebaseProjectId: fbStatus.projectId };
+    }
+    if (msg91Ready) {
+        return { configured: true, provider: 'msg91', firebaseProjectId: fbStatus.projectId };
+    }
+    if (firebaseReady) {
+        return { configured: true, provider: 'firebase', firebaseProjectId: fbStatus.projectId };
+    }
+    return {
+        configured: false,
+        provider: 'none',
+        firebaseProjectId: fbStatus.projectId,
+        reason: fbStatus.reason ||
+            'No SMS OTP provider is configured. Configure Firebase Phone Auth or Twilio (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER) or MSG91 (MSG91_AUTH_KEY, MSG91_TEMPLATE_ID).',
+    };
+}
+function formatSmsPurposeText(purpose) {
+    switch (purpose) {
+        case 'LOGIN_MOBILE':
+            return 'sign in to TradePilot.AI';
+        case 'REGISTER_MOBILE':
+            return 'register your TradePilot.AI account';
+        case 'RESET_PASSWORD':
+            return 'reset your TradePilot.AI password';
+        case 'LINK_MOBILE':
+            return 'link your mobile number on TradePilot.AI';
+        default:
+            return 'verify your TradePilot.AI request';
+    }
+}
+async function deliverSmsOtp(mobileE164, otp, purpose) {
+    const cleanRecipient = mobileE164.trim();
+    if (!/^\+[1-9]\d{7,14}$/.test(cleanRecipient)) {
+        throw new Error('Recipient mobile number must be valid E.164 format.');
+    }
+    const providerStatus = getActiveSmsProviderStatus();
+    if (!providerStatus.configured || (providerStatus.provider !== 'twilio' && providerStatus.provider !== 'msg91')) {
+        throw new Error(providerStatus.reason || 'Direct SMS OTP provider is not configured on the server.');
+    }
+    const smsCfg = getLiveSmsDeliveryConfig();
+    if (otpTestTransport?.sendSms) {
+        await otpTestTransport.sendSms({ to: cleanRecipient, otp, purpose });
+        return {
+            provider: providerStatus.provider,
+            deliveryMode: providerStatus.provider === 'twilio' ? 'TWILIO_SMS' : 'MSG91_SMS',
+        };
+    }
+    if (providerStatus.provider === 'twilio') {
+        const sid = smsCfg.twilioAccountSid || 'AC_TEST';
+        const token = smsCfg.twilioAuthToken || 'test_token';
+        const fromNumber = smsCfg.twilioFromNumber || '+15005550006';
+        const url = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`;
+        const authHeader = `Basic ${Buffer.from(`${sid}:${token}`).toString('base64')}`;
+        const body = `Your TradePilot.AI OTP to ${formatSmsPurposeText(purpose)} is ${otp}. Valid for 5 minutes. Never share this code with anyone.`;
+        if (otpTestTransport?.twilioSmsSend) {
+            const resp = await otpTestTransport.twilioSmsSend({
+                url,
+                to: cleanRecipient,
+                from: fromNumber,
+                body,
+                otp,
+                purpose,
+                authorizationHeader: authHeader,
+            });
+            if (!resp.ok) {
+                const errMsg = String(resp.body?.message || 'Twilio SMS delivery failed.');
+                throw new Error(errMsg.split(token).join('[REDACTED]'));
+            }
+            return { provider: 'twilio', deliveryMode: 'TWILIO_SMS' };
+        }
+        const form = new URLSearchParams({
+            To: cleanRecipient,
+            From: fromNumber,
+            Body: body,
+        });
+        let res;
+        try {
+            res = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    Authorization: authHeader,
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: form.toString(),
+            });
+        }
+        catch (err) {
+            throw new Error(`Failed to reach Twilio SMS API: ${err instanceof Error ? err.message : 'network error'}`);
+        }
+        const json = (await res.json().catch(() => ({})));
+        if (!res.ok) {
+            const rawMsg = (json.message || `HTTP ${res.status}`).split(token).join('[REDACTED]');
+            throw new Error(`Twilio SMS delivery failed: ${rawMsg}`);
+        }
+        return { provider: 'twilio', deliveryMode: 'TWILIO_SMS' };
+    }
+    // MSG91 v5 SendOTP API (uses user's exact mobile without '+' e.g. 919876543210)
+    const digits = cleanRecipient.replace(/^\+/, '');
+    const url = 'https://control.msg91.com/api/v5/otp';
+    const authKey = smsCfg.msg91AuthKey || 'test_msg91_key';
+    const templateId = smsCfg.msg91TemplateId || 'test_template';
+    const headers = {
+        authkey: authKey,
+        'Content-Type': 'application/json',
+    };
+    if (otpTestTransport?.msg91SmsSend) {
+        const resp = await otpTestTransport.msg91SmsSend({
+            url,
+            mobile: digits,
+            templateId,
+            otp,
+            sender: smsCfg.msg91SenderId || undefined,
+            webOtpDomain: smsCfg.msg91WebOtpDomain || undefined,
+            otpExpiry: smsCfg.msg91OtpExpiry,
+            headers,
+        });
+        if (!resp.ok || resp.body?.type !== 'success') {
+            const raw = String(resp.body?.message || 'MSG91 SMS OTP request failed.');
+            throw new Error(raw.split(authKey).join('[REDACTED]'));
+        }
+        return { provider: 'msg91', deliveryMode: 'MSG91_SMS' };
+    }
+    let res;
+    try {
+        res = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                template_id: templateId,
+                mobile: digits,
+                otp,
+                otp_expiry: smsCfg.msg91OtpExpiry,
+                ...(smsCfg.msg91SenderId ? { sender: smsCfg.msg91SenderId } : {}),
+            }),
+        });
+    }
+    catch (err) {
+        throw new Error(`Failed to reach MSG91 SMS API: ${err instanceof Error ? err.message : 'network error'}`);
+    }
+    const json = (await res.json().catch(() => ({})));
+    if (!res.ok || json.type !== 'success') {
+        const rawMsg = (json.message || `HTTP ${res.status}`).split(authKey).join('[REDACTED]');
+        throw new Error(`MSG91 SMS delivery failed: ${rawMsg}`);
+    }
+    return { provider: 'msg91', deliveryMode: 'MSG91_SMS' };
+}
 let cachedEmailStartupStatus = null;
 export function resetResendStartupStatusForTests() {
     cachedEmailStartupStatus = null;
@@ -494,7 +715,7 @@ export function getAuthCapabilities() {
         otpTestTransport?.resendSend ||
         otpTestTransport?.sendEmail ||
         (emailProvider === 'smtp' ? smtpReady : resendReady));
-    const firebaseStatus = getFirebaseAdminConfigStatus();
+    const smsStatus = getActiveSmsProviderStatus();
     return {
         emailProvider,
         emailOtpPrimary: emailProvider === 'smtp' ? 'GMAIL_SMTP' : 'RESEND_HTTPS',
@@ -504,9 +725,10 @@ export function getAuthCapabilities() {
             : emailProvider === 'smtp' && smtpReady
                 ? true
                 : null,
-        smsOtpEnabled: firebaseStatus.configured,
-        smsProviderActive: firebaseStatus.configured ? 'firebase' : 'none',
-        firebaseProjectId: firebaseStatus.projectId,
+        smsOtpEnabled: smsStatus.configured,
+        smsProviderActive: smsStatus.provider,
+        firebaseProjectId: smsStatus.firebaseProjectId,
+        firebaseWebConfig: smsStatus.provider === 'firebase' ? getPublicFirebaseWebConfig() : null,
         demoLoginEnabled: !isProdRuntime && process.env.ALLOW_DEV_DEMO_LOGIN !== 'false',
         otpExpirySeconds: OTP_EXPIRY_SECONDS,
         resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
@@ -570,6 +792,127 @@ export function recordFirebasePhoneInit(params) {
         expiresInSeconds: OTP_EXPIRY_SECONDS,
         cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
     };
+}
+/**
+ * Generates a CSPRNG 6-digit OTP, sends it directly to the requesting user's exact
+ * mobile number via Twilio or MSG91, and stores only its HMAC-SHA256 hash.
+ */
+export async function issueSmsOtpChallenge(params) {
+    const normId = params.mobile.trim();
+    const masked = maskIdentifier('mobile', normId);
+    const now = Date.now();
+    const oneHourAgoIso = new Date(now - 60 * 60 * 1000).toISOString();
+    const recent = db
+        .prepare('SELECT id, last_sent_at, resend_count FROM otp_challenges WHERE channel = ? AND identifier = ? AND purpose = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1')
+        .get('mobile', normId, params.purpose, oneHourAgoIso);
+    if (recent) {
+        const elapsedSec = (now - new Date(recent.last_sent_at).getTime()) / 1000;
+        if (elapsedSec < OTP_RESEND_COOLDOWN_SECONDS) {
+            throw new Error(`Please wait ${Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - elapsedSec)}s before requesting another OTP.`);
+        }
+        const hourCount = db
+            .prepare('SELECT COUNT(*) as cnt FROM otp_challenges WHERE channel = ? AND identifier = ? AND created_at >= ?')
+            .get('mobile', normId, oneHourAgoIso);
+        if (hourCount.cnt >= 6) {
+            recordSecurityAudit({
+                userId: params.userId,
+                eventType: 'OTP_RATE_LIMITED',
+                identifierMasked: masked,
+                ipAddress: params.ipAddress,
+                userAgent: params.userAgent,
+                success: false,
+                detail: `Exceeded hourly SMS OTP send limit for ${params.purpose}`,
+            });
+            throw new Error('Maximum OTP requests per hour reached. Please try again later.');
+        }
+    }
+    const expirySeconds = OTP_EXPIRY_SECONDS;
+    const challengeId = crypto.randomUUID();
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const expiresAt = new Date(now + expirySeconds * 1000).toISOString();
+    const nowIso = new Date(now).toISOString();
+    // Send directly to this user's own mobile number first; never store unissued failures
+    const delivery = await deliverSmsOtp(normId, otp, params.purpose);
+    const storedOtpHash = hashOtp(otp, normId, params.purpose);
+    db.prepare(`INSERT INTO otp_challenges
+     (id, channel, identifier, purpose, otp_hash, delivery_mode, is_demo, attempts, resend_count, last_sent_at, expires_at, consumed_at, created_at)
+     VALUES (?, 'mobile', ?, ?, ?, ?, 0, 0, ?, ?, ?, NULL, ?)`).run(challengeId, normId, params.purpose, storedOtpHash, delivery.deliveryMode, (recent?.resend_count ?? 0) + 1, nowIso, expiresAt, nowIso);
+    recordSecurityAudit({
+        userId: params.userId,
+        eventType: 'OTP_SENT',
+        identifierMasked: masked,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+        success: true,
+        detail: `Issued SMS OTP for ${params.purpose} via ${delivery.deliveryMode}`,
+    });
+    return {
+        challengeId,
+        provider: delivery.provider,
+        expiresAt,
+        expiresInSeconds: expirySeconds,
+        cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+        deliveryMode: delivery.deliveryMode,
+    };
+}
+export function verifySmsOtpChallenge(params) {
+    const normId = params.mobile.trim();
+    const masked = maskIdentifier('mobile', normId);
+    const row = db
+        .prepare('SELECT id, otp_hash, is_demo, attempts, expires_at, consumed_at FROM otp_challenges WHERE channel = ? AND identifier = ? AND purpose = ? ORDER BY created_at DESC LIMIT 1')
+        .get('mobile', normId, params.purpose);
+    if (!row || row.consumed_at) {
+        throw new Error('No active SMS OTP found. Please request a new code.');
+    }
+    if (row.is_demo === 1 || row.otp_hash === 'FIREBASE_CLIENT_MANAGED') {
+        throw new Error('This SMS challenge must be verified via Firebase Phone Authentication.');
+    }
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+        throw new Error('OTP has expired. Please request a new verification code.');
+    }
+    if (row.attempts >= OTP_MAX_ATTEMPTS) {
+        throw new Error('Too many failed OTP attempts. Please request a new code.');
+    }
+    const valid = verifyOtpHash(params.otp.trim(), normId, params.purpose, row.otp_hash);
+    if (!valid) {
+        const nextAttempts = row.attempts + 1;
+        db.prepare('UPDATE otp_challenges SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
+        recordSecurityAudit({
+            userId: params.userId,
+            eventType: 'OTP_FAILED',
+            identifierMasked: masked,
+            ipAddress: params.ipAddress,
+            userAgent: params.userAgent,
+            success: false,
+            detail: `Incorrect SMS OTP for ${params.purpose} (${nextAttempts}/${OTP_MAX_ATTEMPTS})`,
+        });
+        const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+        throw new Error(remaining > 0
+            ? `Invalid OTP code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+            : 'Too many failed OTP attempts. Please request a new verification code.');
+    }
+    const claim = db
+        .prepare('UPDATE otp_challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL')
+        .run(new Date().toISOString(), row.id);
+    if (Number(claim.changes || 0) !== 1) {
+        throw new Error('This OTP has already been used. Please request a new code.');
+    }
+    recordSecurityAudit({
+        userId: params.userId,
+        eventType: 'OTP_VERIFIED',
+        identifierMasked: masked,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+        success: true,
+        detail: `Verified direct SMS OTP for ${params.purpose}`,
+    });
+    const verificationToken = signVerificationToken({
+        purpose: params.purpose,
+        channel: 'mobile',
+        identifier: normId,
+        isDemo: false,
+    });
+    return { verificationToken, mobile: normId };
 }
 export async function issueOtpChallenge(params) {
     if (params.channel !== 'email') {
@@ -637,7 +980,9 @@ export async function verifyOtpChallengeAsync(params) {
     return verifyOtpChallenge(params);
 }
 export function verifyOtpChallenge(params) {
-    const normId = params.identifier.trim().toLowerCase();
+    const normId = params.channel === 'mobile'
+        ? params.identifier.trim()
+        : params.identifier.trim().toLowerCase();
     const masked = maskIdentifier(params.channel, normId);
     const row = db
         .prepare('SELECT id, otp_hash, is_demo, attempts, expires_at, consumed_at FROM otp_challenges WHERE channel = ? AND identifier = ? AND purpose = ? ORDER BY created_at DESC LIMIT 1')

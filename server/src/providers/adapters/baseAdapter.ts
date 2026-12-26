@@ -95,7 +95,7 @@ class ProviderHealthRegistry {
     rec.status = 'HEALTHY';
   }
 
-  recordError(id: string, errMessage: string, httpStatus?: number) {
+  recordError(id: string, errMessage: string, httpStatus?: number, retryAfterMs?: number) {
     const rec = this.records.get(id);
     if (!rec) return;
     rec.requestCount += 1;
@@ -104,8 +104,13 @@ class ProviderHealthRegistry {
     const fails = (this.failureCounts.get(id) ?? 0) + 1;
     this.failureCounts.set(id, fails);
 
-    // Exponential backoff: 2s, 4s, 8s, 16s, capped at 30s
-    const delayMs = Math.min(30000, Math.pow(2, Math.min(fails, 4)) * 1000);
+    // Exponential backoff: 2s, 4s, 8s, 16s, capped at 30s (or upstream Retry-After when higher)
+    const expDelayMs = Math.min(30000, Math.pow(2, Math.min(fails, 4)) * 1000);
+    const boundedRetryAfterMs =
+      retryAfterMs && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? Math.min(120_000, retryAfterMs)
+        : 0;
+    const delayMs = Math.max(expDelayMs, boundedRetryAfterMs);
     rec.backoffUntil = new Date(Date.now() + delayMs).toISOString();
     rec.status = httpStatus === 429 ? 'RATE_LIMITED' : fails >= 3 ? 'UNAVAILABLE' : 'DEGRADED';
   }
@@ -113,6 +118,22 @@ class ProviderHealthRegistry {
   getAll(): ProviderHealthRecord[] {
     return Array.from(this.records.values());
   }
+}
+
+export function parseRetryAfterMs(headerVal: string | string[] | null | undefined): number | undefined {
+  const raw = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.ceil(secs * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const diff = dateMs - Date.now();
+    return diff > 0 ? diff : undefined;
+  }
+  return undefined;
 }
 
 export const providerHealth = new ProviderHealthRegistry();
@@ -141,15 +162,19 @@ export async function trackedFetchJson<T>(
     });
     if (!res.ok) {
       const msg = `HTTP ${res.status} from ${new URL(url).hostname}`;
-      providerHealth.recordError(providerId, msg, res.status);
+      const retryAfterMs =
+        res.status === 429 ? parseRetryAfterMs(res.headers.get('retry-after')) : undefined;
+      providerHealth.recordError(providerId, msg, res.status, retryAfterMs);
       throw new Error(msg);
     }
     const json = (await res.json()) as T;
     providerHealth.recordSuccess(providerId, performance.now() - start);
     return json;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Upstream fetch error';
-    providerHealth.recordError(providerId, msg);
+    if (!providerHealth.isInBackoff(providerId)) {
+      const msg = err instanceof Error ? err.message : 'Upstream fetch error';
+      providerHealth.recordError(providerId, msg);
+    }
     throw err;
   } finally {
     clearTimeout(timer);

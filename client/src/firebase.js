@@ -1,4 +1,5 @@
 export {
+  applyRuntimeFirebaseConfig,
   auth,
   confirmFirebasePhoneOtp,
   formatFirebasePhoneError,

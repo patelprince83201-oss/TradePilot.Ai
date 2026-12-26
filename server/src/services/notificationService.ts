@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { config } from '../config.js';
+import { config, getLiveTelegramConfig } from '../config.js';
 import { db } from '../db.js';
 import type { TriggeredAlertEvent } from './alertEngine.js';
 import { getAuthCapabilities, sendTransactionalEmail } from './authService.js';
@@ -13,6 +13,8 @@ export interface NotificationPreferences {
   inAppEnabled: boolean;
   soundEnabled: boolean;
   smsEnabled: boolean;
+  telegramEnabled: boolean;
+  telegramChatId: string | null;
   updatedAt: string;
 }
 
@@ -46,6 +48,8 @@ export interface NotificationChannelStatus {
   freeEmailDailyLimit: number;
   pushConfigured: boolean;
   pushSubscriptionCount: number;
+  telegramBotConfigured: boolean;
+  telegramUserLinked: boolean;
   telegramConfigured: boolean;
   smsAvailable: boolean;
   smsNotice: string;
@@ -66,6 +70,19 @@ export function setRealtimeNotificationDispatcher(
   dispatcher: RealtimeNotificationDispatcher | null
 ): void {
   realtimeNotificationDispatcher = dispatcher;
+}
+
+export function emitRealtimeNotification(
+  userId: string,
+  payload: {
+    type: 'NOTIFICATION';
+    notification: UserNotificationRecord;
+    soundEnabled: boolean;
+  }
+): void {
+  if (realtimeNotificationDispatcher) {
+    realtimeNotificationDispatcher(userId, payload);
+  }
 }
 
 interface UserContactRow {
@@ -132,7 +149,7 @@ export function resolveAuthenticatedUserContact(userId: string): {
 export function getOrCreateNotificationPreferences(userId: string): NotificationPreferences {
   const row = db
     .prepare(
-      'SELECT email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, updated_at FROM notification_preferences WHERE user_id = ?'
+      'SELECT email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, telegram_enabled, telegram_chat_id, updated_at FROM notification_preferences WHERE user_id = ?'
     )
     .get(userId) as
     | {
@@ -141,6 +158,8 @@ export function getOrCreateNotificationPreferences(userId: string): Notification
         in_app_enabled: number;
         sound_enabled: number;
         sms_enabled: number;
+        telegram_enabled: number | null;
+        telegram_chat_id: string | null;
         updated_at: string;
       }
     | undefined;
@@ -152,6 +171,8 @@ export function getOrCreateNotificationPreferences(userId: string): Notification
       inAppEnabled: row.in_app_enabled === 1,
       soundEnabled: row.sound_enabled === 1,
       smsEnabled: row.sms_enabled === 1,
+      telegramEnabled: row.telegram_enabled !== 0,
+      telegramChatId: row.telegram_chat_id?.trim() || null,
       updatedAt: row.updated_at,
     };
   }
@@ -159,8 +180,8 @@ export function getOrCreateNotificationPreferences(userId: string): Notification
   const now = new Date().toISOString();
   db.prepare(
     `INSERT OR IGNORE INTO notification_preferences (
-       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, updated_at
-     ) VALUES (?, 1, 1, 1, 1, 0, ?)`
+       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, telegram_enabled, telegram_chat_id, updated_at
+     ) VALUES (?, 1, 1, 1, 1, 0, 1, NULL, ?)`
   ).run(userId, now);
 
   return {
@@ -169,6 +190,8 @@ export function getOrCreateNotificationPreferences(userId: string): Notification
     inAppEnabled: true,
     soundEnabled: true,
     smsEnabled: false,
+    telegramEnabled: true,
+    telegramChatId: null,
     updatedAt: now,
   };
 }
@@ -181,9 +204,16 @@ export function updateNotificationPreferences(
     inAppEnabled: boolean;
     soundEnabled: boolean;
     smsEnabled: boolean;
+    telegramEnabled: boolean;
+    telegramChatId: string | null;
   }>
 ): NotificationPreferences {
   const current = getOrCreateNotificationPreferences(userId);
+  const nextChatId =
+    patch.telegramChatId !== undefined
+      ? patch.telegramChatId?.trim() || null
+      : current.telegramChatId;
+
   const next: NotificationPreferences = {
     emailEnabled: patch.emailEnabled ?? current.emailEnabled,
     pushEnabled: patch.pushEnabled ?? current.pushEnabled,
@@ -191,19 +221,23 @@ export function updateNotificationPreferences(
     soundEnabled: patch.soundEnabled ?? current.soundEnabled,
     // Keep SMS disabled unless an external SMS provider is configured
     smsEnabled: false,
+    telegramEnabled: patch.telegramEnabled ?? current.telegramEnabled,
+    telegramChatId: nextChatId,
     updatedAt: new Date().toISOString(),
   };
 
   db.prepare(
     `INSERT INTO notification_preferences (
-       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       user_id, email_enabled, push_enabled, in_app_enabled, sound_enabled, sms_enabled, telegram_enabled, telegram_chat_id, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET
        email_enabled = excluded.email_enabled,
        push_enabled = excluded.push_enabled,
        in_app_enabled = excluded.in_app_enabled,
        sound_enabled = excluded.sound_enabled,
        sms_enabled = excluded.sms_enabled,
+       telegram_enabled = excluded.telegram_enabled,
+       telegram_chat_id = excluded.telegram_chat_id,
        updated_at = excluded.updated_at`
   ).run(
     userId,
@@ -212,6 +246,8 @@ export function updateNotificationPreferences(
     next.inAppEnabled ? 1 : 0,
     next.soundEnabled ? 1 : 0,
     0,
+    next.telegramEnabled ? 1 : 0,
+    next.telegramChatId,
     next.updatedAt
   );
 
@@ -372,6 +408,9 @@ export function getNotificationChannelStatus(userId: string): NotificationChanne
   const vapid = getOrCreateVapidKeys();
 
   const telegramStatus = getTelegramStatus();
+  const prefs = getOrCreateNotificationPreferences(userId);
+  const isAdmin = contact.role.toLowerCase() === 'admin';
+  const hasUserChatId = Boolean(prefs.telegramChatId || (isAdmin && getLiveTelegramConfig().chatId));
 
   return {
     identifiedEmail: contact.targetEmail,
@@ -382,7 +421,9 @@ export function getNotificationChannelStatus(userId: string): NotificationChanne
     freeEmailDailyLimit: config.notifications.freeEmailDailyLimit,
     pushConfigured: Boolean(vapid.publicKey),
     pushSubscriptionCount: subRow.cnt,
-    telegramConfigured: telegramStatus.configured,
+    telegramBotConfigured: telegramStatus.botConfigured,
+    telegramUserLinked: hasUserChatId,
+    telegramConfigured: telegramStatus.botConfigured && hasUserChatId,
     smsAvailable: false,
     smsNotice:
       'Optional SMS alerts require connecting an external SMS provider (such as Twilio or MSG91). Email, Browser Push, Sound, and In-App alerts work free out of the box.',
@@ -688,14 +729,22 @@ export async function dispatchNotificationForEvent(
     channelSummary.push = 'disabled_by_user';
   }
 
-  // 4. Telegram Bot Notification (strictly for the owner admin account when configured on backend)
+  // 4. Per-User Telegram Bot Notification (strictly to THIS user's configured Telegram Chat ID; admin fallback only for owner admin)
+  const isAdminOwner = contact.role.toLowerCase() === 'admin';
+  const resolvedChatId =
+    prefs.telegramChatId || (isAdminOwner ? getLiveTelegramConfig().chatId : '');
+
   if (
     !options?.isTest &&
-    contact.role.toLowerCase() === 'admin' &&
-    getTelegramStatus().configured &&
+    prefs.telegramEnabled &&
+    resolvedChatId &&
+    getTelegramStatus().botConfigured &&
     claimDeliveryChannel(evt.userId, evt.id, 'telegram')
   ) {
-    const tgRes = await sendPriceAlertToTelegram(evt);
+    const tgRes = await sendPriceAlertToTelegram(evt, {
+      chatId: resolvedChatId,
+      allowGlobalAdminFallback: isAdminOwner,
+    });
     if (tgRes.ok) {
       channelSummary.telegram = 'sent';
       updateDeliveryStatus(evt.id, 'telegram', 'sent', 'Delivered via Telegram Bot API');
@@ -708,6 +757,10 @@ export async function dispatchNotificationForEvent(
         tgRes.error || 'Telegram delivery failed'
       );
     }
+  } else if (!options?.isTest && prefs.telegramEnabled && !resolvedChatId) {
+    channelSummary.telegram = 'skipped_no_telegram_chat_id';
+  } else if (!options?.isTest && !prefs.telegramEnabled) {
+    channelSummary.telegram = 'disabled_by_user';
   }
 
   // Persist final channel summary on the in-app notification row & broadcast via WebSocket

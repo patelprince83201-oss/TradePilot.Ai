@@ -10,7 +10,6 @@ interface MarketScannerViewProps {
 export function MarketScannerView({ onSelectSymbol }: MarketScannerViewProps) {
   const [timeframe, setTimeframe] = useState<Timeframe>('1h');
   const [rows, setRows] = useState<ScannerRow[]>([]);
-  const [unconfiguredCount, setUnconfiguredCount] = useState(0);
   const [filter, setFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH' | 'OVERSOLD' | 'OVERBOUGHT'>('ALL');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -20,8 +19,11 @@ export function MarketScannerView({ onSelectSymbol }: MarketScannerViewProps) {
     setError('');
     try {
       const res = await api.getScanner(tf);
-      setRows(res.rows);
-      setUnconfiguredCount(res.unconfiguredCount);
+      setRows(
+        res.rows.filter(
+          (r) => !r.symbol.endsWith('.NSE') && !r.symbol.endsWith('.BSE') && r.exchange !== 'NSE' && r.exchange !== 'BSE'
+        )
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Market scan failed.');
     } finally {
@@ -52,7 +54,7 @@ export function MarketScannerView({ onSelectSymbol }: MarketScannerViewProps) {
             <h2 className="text-lg font-semibold tp-text">Live Technical Market Scanner</h2>
           </div>
           <p className="text-xs tp-muted mt-1">
-            Scans all live feeds ({rows.length} active; {unconfiguredCount} Indian symbols awaiting licensed API key) on real {timeframe} OHLCV bars.
+            Scans all live cryptocurrency feeds ({rows.length} active) on real {timeframe} OHLCV bars.
           </p>
         </div>
 

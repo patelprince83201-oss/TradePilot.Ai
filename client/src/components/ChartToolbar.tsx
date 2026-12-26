@@ -129,7 +129,11 @@ export function ChartToolbar({
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
 
   const hasValidAiSetup = Boolean(
-    aiAnalysis && aiAnalysis.symbol === symbol && aiAnalysis.signal !== 'WAIT' && aiDrawingsActive
+    aiAnalysis &&
+      aiAnalysis.symbol === symbol &&
+      aiAnalysis.timeframe === timeframe &&
+      aiAnalysis.signal !== 'WAIT' &&
+      aiDrawingsActive
   );
   const anyAiVisible = Boolean(showAiLevels && (showAiTp1 || showAiTp2 || showAiSl)) || Boolean(showAiBoxes);
   const allAiVisible = Boolean(showAiLevels && showAiTp1 && showAiTp2 && showAiSl && showAiBoxes);

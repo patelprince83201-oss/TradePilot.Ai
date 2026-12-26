@@ -11,11 +11,7 @@ interface MarketsDirectoryViewProps {
 }
 
 const CATEGORIES: Array<{ id: 'ALL' | MarketCategory; label: string }> = [
-  { id: 'ALL', label: 'All Markets' },
-  { id: 'CRYPTO', label: 'Cryptocurrencies' },
-  { id: 'INDIA_INDEX', label: 'Indian Indices' },
-  { id: 'NSE_STOCK', label: 'NSE Equities' },
-  { id: 'BSE_STOCK', label: 'BSE Equities' },
+  { id: 'ALL', label: 'All Cryptocurrencies' },
 ];
 
 export function MarketsDirectoryView({
@@ -27,15 +23,17 @@ export function MarketsDirectoryView({
 }: MarketsDirectoryViewProps) {
   const [cat, setCat] = useState<'ALL' | MarketCategory>('ALL');
 
-  const rows = catalog.filter((c) => cat === 'ALL' || c.market === cat);
+  const rows = catalog.filter(
+    (c) => c.market === 'CRYPTO' && (cat === 'ALL' || c.market === cat)
+  );
 
   return (
     <div className="space-y-4">
       <div className="rounded-xl border tp-surface p-5 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold tp-text">Supported Markets Directory</h2>
+          <h2 className="text-lg font-semibold tp-text">Supported Crypto Markets</h2>
           <p className="text-xs tp-muted mt-0.5">
-            NSE, BSE, NIFTY, BANKNIFTY, SENSEX & Cryptocurrencies with explicit data licensing status.
+            Live cryptocurrencies powered by Delta Exchange and verified crypto market feeds.
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
@@ -105,7 +103,7 @@ export function MarketsDirectoryView({
                             : 'bg-amber-500/15 text-amber-500'
                         }`}
                       >
-                        {q?.status === 'LIVE' ? 'LIVE' : 'KEY REQUIRED'}
+                        {q?.status === 'LIVE' ? 'LIVE' : 'UNAVAILABLE'}
                       </span>
                     </td>
                     <td className="py-3 px-4 text-right space-x-2">
