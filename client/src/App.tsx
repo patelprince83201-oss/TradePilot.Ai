@@ -523,15 +523,15 @@ export function App() {
     setOrderBook((prev) => (prev && prev.symbol === symbol ? prev : null));
     setLiveBarUpdate(null);
     try {
-      const [cRes, iRes, obRes] = await Promise.all([
+      const [cRes, indSettled, obSettled] = await Promise.all([
         api.getCandles(symbol, tf, { range, signal: abortCtrl.signal }),
-        api.getIndicators(symbol, tf, abortCtrl.signal),
-        api.getOrderBook(symbol, abortCtrl.signal),
+        Promise.allSettled([api.getIndicators(symbol, tf, abortCtrl.signal)]).then((r) => r[0]),
+        Promise.allSettled([api.getOrderBook(symbol, abortCtrl.signal)]).then((r) => r[0]),
       ]);
       if (abortCtrl.signal.aborted || reqId !== symbolReqIdRef.current) return;
       setCandles(cRes);
-      setIndicators(iRes.bundle);
-      setOrderBook(obRes);
+      setIndicators(indSettled.status === 'fulfilled' ? indSettled.value.bundle : null);
+      setOrderBook(obSettled.status === 'fulfilled' ? obSettled.value : null);
       if (cRes.status !== 'LIVE' || cRes.bars.length === 0) {
         setMarketDataStatus('UNAVAILABLE');
         const reason =
@@ -825,7 +825,7 @@ export function App() {
       }
       const controller = new AbortController();
       healthAbortController = controller;
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
       try {
         const res = await fetch(getApiUrl('/health'), {
           method: 'GET',

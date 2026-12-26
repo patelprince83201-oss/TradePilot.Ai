@@ -19,6 +19,7 @@ import { ApiRequestError, api } from '../api';
 import {
   applyRuntimeFirebaseConfig,
   confirmFirebasePhoneOtp,
+  formatMissingFirebaseConfigError,
   isFirebaseClientConfigured,
   resetFirebaseRecaptcha,
   sendFirebasePhoneOtp,
@@ -263,9 +264,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     if (res.provider === 'firebase') {
       applyRuntimeFirebaseConfig(res.firebaseWebConfig);
       if (!isFirebaseClientConfigured()) {
-        throw new Error(
-          'Firebase Web SDK configuration is missing. Configure VITE_FIREBASE_* in client/.env or Render environment variables.'
-        );
+        throw new Error(formatMissingFirebaseConfigError());
       }
       firebaseConfirmationRef.current = await sendFirebasePhoneOtp(
         res.mobile,
@@ -578,9 +577,7 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
         if (provider === 'firebase') {
           applyRuntimeFirebaseConfig(res.firebaseWebConfig);
           if (!isFirebaseClientConfigured()) {
-            throw new Error(
-              'Firebase Web SDK configuration is missing. Configure VITE_FIREBASE_* in client/.env or Render environment variables.'
-            );
+            throw new Error(formatMissingFirebaseConfigError());
           }
           const cleanDigits = forgotIdentifier.replace(/[\s\-()]/g, '').replace(/^0+/, '');
           const e164 = cleanDigits.startsWith('+') ? cleanDigits : `+91${cleanDigits}`;

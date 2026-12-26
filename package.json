@@ -7,7 +7,7 @@
     "dev": "node scripts/dev.mjs",
     "build": "npm --prefix server run build && npm --prefix client run build",
     "start": "npm --prefix server run start",
-    "test": "npm --prefix server test && npx --prefix server tsx --test client/src/drawings/coords.test.ts client/src/indicators/engine.test.ts client/src/utils/webOtp.test.ts"
+    "test": "npm --prefix server test && npx --prefix server tsx --test client/src/drawings/coords.test.ts client/src/indicators/engine.test.ts client/src/utils/webOtp.test.ts client/src/firebase.test.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.0",

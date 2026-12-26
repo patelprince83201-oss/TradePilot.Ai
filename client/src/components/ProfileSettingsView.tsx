@@ -12,7 +12,9 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import {
+  applyRuntimeFirebaseConfig,
   confirmFirebasePhoneOtp,
+  formatMissingFirebaseConfigError,
   isFirebaseClientConfigured,
   resetFirebaseRecaptcha,
   sendFirebasePhoneOtp,
@@ -143,12 +145,13 @@ export function ProfileSettingsView({
     e.preventDefault();
     setSecurityErr('');
     setSecurityMsg('');
-    if (!isFirebaseClientConfigured()) {
-      setSecurityErr('Firebase Web SDK is not configured in client/.env.');
-      return;
-    }
     try {
       const res = await api.sendLinkMobileOtp(linkMobile, linkCountryCode);
+      applyRuntimeFirebaseConfig(res.firebaseWebConfig);
+      if (!isFirebaseClientConfigured()) {
+        setSecurityErr(formatMissingFirebaseConfigError());
+        return;
+      }
       linkFirebaseConfirmRef.current = await sendFirebasePhoneOtp(
         res.mobile,
         'firebase-link-recaptcha-container'

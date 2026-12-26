@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://tradepilot-ai-1-poia.onrender.com/api/$1"
+    }
+  ]
+}

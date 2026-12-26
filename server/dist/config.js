@@ -318,12 +318,12 @@ function readPublicClientFirebaseEnvFromDisk() {
  */
 export function getPublicFirebaseWebConfig() {
     const diskFallback = readPublicClientFirebaseEnvFromDisk();
-    const apiKey = firstNonEmpty(process.env.VITE_FIREBASE_API_KEY, diskFallback.VITE_FIREBASE_API_KEY);
-    const authDomain = firstNonEmpty(process.env.VITE_FIREBASE_AUTH_DOMAIN, diskFallback.VITE_FIREBASE_AUTH_DOMAIN);
-    const projectId = firstNonEmpty(process.env.VITE_FIREBASE_PROJECT_ID, diskFallback.VITE_FIREBASE_PROJECT_ID, process.env.FIREBASE_PROJECT_ID);
-    const storageBucket = firstNonEmpty(process.env.VITE_FIREBASE_STORAGE_BUCKET, diskFallback.VITE_FIREBASE_STORAGE_BUCKET);
-    const messagingSenderId = firstNonEmpty(process.env.VITE_FIREBASE_MESSAGING_SENDER_ID, diskFallback.VITE_FIREBASE_MESSAGING_SENDER_ID);
-    const appId = firstNonEmpty(process.env.VITE_FIREBASE_APP_ID, diskFallback.VITE_FIREBASE_APP_ID);
+    const apiKey = firstNonEmpty(process.env.VITE_FIREBASE_API_KEY, process.env.FIREBASE_WEB_API_KEY, process.env.FIREBASE_API_KEY, diskFallback.VITE_FIREBASE_API_KEY);
+    const authDomain = firstNonEmpty(process.env.VITE_FIREBASE_AUTH_DOMAIN, process.env.FIREBASE_WEB_AUTH_DOMAIN, process.env.FIREBASE_AUTH_DOMAIN, diskFallback.VITE_FIREBASE_AUTH_DOMAIN);
+    const projectId = firstNonEmpty(process.env.VITE_FIREBASE_PROJECT_ID, process.env.FIREBASE_WEB_PROJECT_ID, diskFallback.VITE_FIREBASE_PROJECT_ID, process.env.FIREBASE_PROJECT_ID);
+    const storageBucket = firstNonEmpty(process.env.VITE_FIREBASE_STORAGE_BUCKET, process.env.FIREBASE_WEB_STORAGE_BUCKET, process.env.FIREBASE_STORAGE_BUCKET, diskFallback.VITE_FIREBASE_STORAGE_BUCKET);
+    const messagingSenderId = firstNonEmpty(process.env.VITE_FIREBASE_MESSAGING_SENDER_ID, process.env.FIREBASE_WEB_MESSAGING_SENDER_ID, process.env.FIREBASE_MESSAGING_SENDER_ID, diskFallback.VITE_FIREBASE_MESSAGING_SENDER_ID);
+    const appId = firstNonEmpty(process.env.VITE_FIREBASE_APP_ID, process.env.FIREBASE_WEB_APP_ID, process.env.FIREBASE_APP_ID, diskFallback.VITE_FIREBASE_APP_ID);
     if (!apiKey ||
         !authDomain ||
         !projectId ||

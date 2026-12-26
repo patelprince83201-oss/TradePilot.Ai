@@ -18,14 +18,47 @@ export interface FirebasePublicWebConfig {
   appId: string;
 }
 
+const clientEnv =
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env || {};
+
 const runtimeConfig: FirebasePublicWebConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY?.trim() || '',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN?.trim() || '',
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID?.trim() || '',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || '',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID?.trim() || '',
+  apiKey: clientEnv.VITE_FIREBASE_API_KEY?.trim() || '',
+  authDomain: clientEnv.VITE_FIREBASE_AUTH_DOMAIN?.trim() || '',
+  projectId: clientEnv.VITE_FIREBASE_PROJECT_ID?.trim() || '',
+  storageBucket: clientEnv.VITE_FIREBASE_STORAGE_BUCKET?.trim() || '',
+  messagingSenderId: clientEnv.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || '',
+  appId: clientEnv.VITE_FIREBASE_APP_ID?.trim() || '',
 };
+
+const REQUIRED_FIREBASE_WEB_ENV_MAP: Array<[keyof FirebasePublicWebConfig, string]> = [
+  ['apiKey', 'VITE_FIREBASE_API_KEY'],
+  ['authDomain', 'VITE_FIREBASE_AUTH_DOMAIN'],
+  ['projectId', 'VITE_FIREBASE_PROJECT_ID'],
+  ['appId', 'VITE_FIREBASE_APP_ID'],
+];
+
+function isValidWebField(val?: string): boolean {
+  const cleaned = (val || '').trim();
+  if (!cleaned) return false;
+  if (cleaned.includes('your-firebase-') || cleaned.includes('replace-with-')) return false;
+  return true;
+}
+
+export function getMissingFirebaseClientKeys(): string[] {
+  const missing: string[] = [];
+  for (const [field, envName] of REQUIRED_FIREBASE_WEB_ENV_MAP) {
+    if (!isValidWebField(runtimeConfig[field])) {
+      missing.push(envName);
+    }
+  }
+  return missing;
+}
+
+export function formatMissingFirebaseConfigError(): string {
+  const missing = getMissingFirebaseClientKeys();
+  const missingDetail = missing.length > 0 ? ` Missing: ${missing.join(', ')}.` : '';
+  return `Firebase Web SDK configuration is missing.${missingDetail} Configure VITE_FIREBASE_* in Vercel Environment Variables (then redeploy) or in client/.env / Render environment variables.`;
+}
 
 export function applyRuntimeFirebaseConfig(cfg?: FirebasePublicWebConfig | null): void {
   if (!cfg || isFirebaseClientConfigured()) return;
@@ -46,14 +79,7 @@ export function applyRuntimeFirebaseConfig(cfg?: FirebasePublicWebConfig | null)
 }
 
 export function isFirebaseClientConfigured(): boolean {
-  return Boolean(
-    runtimeConfig.apiKey &&
-      runtimeConfig.authDomain &&
-      runtimeConfig.projectId &&
-      runtimeConfig.appId &&
-      !runtimeConfig.apiKey.includes('your-firebase-') &&
-      !runtimeConfig.projectId.includes('your-firebase-')
-  );
+  return getMissingFirebaseClientKeys().length === 0;
 }
 
 let cachedApp: FirebaseApp | null = null;
@@ -125,9 +151,7 @@ export async function sendFirebasePhoneOtp(
 ): Promise<ConfirmationResult> {
   const clientAuth = getFirebaseClientAuth();
   if (!clientAuth) {
-    throw new Error(
-      'Firebase Phone SDK is not configured. Set VITE_FIREBASE_* variables in client/.env or Render environment variables.'
-    );
+    throw new Error(formatMissingFirebaseConfigError());
   }
 
   resetFirebaseRecaptcha();

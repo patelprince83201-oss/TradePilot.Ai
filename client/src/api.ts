@@ -56,20 +56,37 @@ function normalizeApiOrigin(raw: string): string {
   return clean.endsWith('/api') ? clean.slice(0, -4) : clean;
 }
 
+const DEFAULT_VERCEL_BACKEND_ORIGIN = 'https://tradepilot-ai-1-poia.onrender.com';
+
 const envVars = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
-const API_ORIGIN = normalizeApiOrigin(envVars?.VITE_API_URL || envVars?.VITE_API_BASE_URL || '');
+const CONFIGURED_API_ORIGIN = normalizeApiOrigin(
+  envVars?.VITE_API_URL || envVars?.VITE_API_BASE_URL || ''
+);
+
+export function resolveApiOrigin(): string {
+  if (CONFIGURED_API_ORIGIN) return CONFIGURED_API_ORIGIN;
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname.toLowerCase();
+    if (host.endsWith('.vercel.app')) {
+      return DEFAULT_VERCEL_BACKEND_ORIGIN;
+    }
+  }
+  return '';
+}
 
 export function getApiUrl(path: string): string {
   const suffix = path.startsWith('/') ? path : `/${path}`;
-  return API_ORIGIN ? `${API_ORIGIN}/api${suffix}` : `/api${suffix}`;
+  const origin = resolveApiOrigin();
+  return origin ? `${origin}/api${suffix}` : `/api${suffix}`;
 }
 
 export function getWebSocketUrl(): string {
   const explicitWs = (envVars?.VITE_WS_URL || '').trim();
   if (explicitWs) return explicitWs;
-  if (API_ORIGIN) {
+  const origin = resolveApiOrigin();
+  if (origin) {
     try {
-      const parsed = new URL(API_ORIGIN);
+      const parsed = new URL(origin);
       const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
       return `${wsProto}//${parsed.host}/ws`;
     } catch {
@@ -182,7 +199,11 @@ async function executeHttpRequest<T>(path: string, options: RequestInit = {}): P
   const storedToken = getStoredSessionToken();
   const isHeavyMarketEndpoint =
     path.startsWith('/markets/candles') || path.startsWith('/markets/analyze');
-  const timeoutMs = isHeavyMarketEndpoint ? 30000 : 15000;
+  const timeoutMs = isHeavyMarketEndpoint
+    ? 45000
+    : path.startsWith('/markets/')
+      ? 30000
+      : 20000;
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
 
